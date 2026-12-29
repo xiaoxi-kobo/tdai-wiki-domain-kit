@@ -158,10 +158,13 @@ def write_index_file(wid: str, content: str) -> None:
     """将渲染好的 index.md 写回目标 wiki（支持本地卷直写或 docker exec 写容器）。"""
     local_root = os.environ.get("TDAI_WIKI_DATA_ROOT")
     if local_root:
-        target = Path(local_root) / wid / "wiki" / "index.md"
-        if target.parent.is_dir() and os.access(target.parent, os.W_OK):
-            target.write_text(content, encoding="utf-8")
-            return
+        try:
+            target = Path(local_root) / wid / "wiki" / "index.md"
+            if target.parent.is_dir() and os.access(target.parent, os.W_OK):
+                target.write_text(content, encoding="utf-8")
+                return
+        except PermissionError:
+            pass
     container = os.environ.get("TDAI_CONTAINER", "tdai-memory-hub")
     team = os.environ.get("ROUTER_TEAM") or os.environ.get("TDAI_TEAM_ID") or ""
     if not team:
