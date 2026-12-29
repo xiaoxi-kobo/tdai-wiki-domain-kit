@@ -1,0 +1,19 @@
+{
+  "_comment": "domain_map.json 示例：slug -> 你在 TDAI Knowledge 里的 llm_wiki。真实文件通常含你的全部域。",
+  "example-domain-a": {
+    "wiki_id": "wiki-xxxxxxxx",
+    "name": "示例域 A",
+    "summary": "一句话说清这个域收什么：资产、服务、端点、配置事实、稳定结论；不收操作步骤与排障过程。",
+    "bind": ["agt-xxxxxxxx"],
+    "max_pages": 30,
+    "aliases": ["示例", "example", "endpoint", "quota"]
+  },
+  "example-domain-b": {
+    "wiki_id": "wiki-yyyyyyyy",
+    "name": "示例域 B",
+    "summary": "另一个正交主题的域，用于演示判域与并入/新建的边界。",
+    "bind": ["agt-xxxxxxxx"],
+    "max_pages": 45,
+    "aliases": ["示例 B", "example-b"]
+  }
+}

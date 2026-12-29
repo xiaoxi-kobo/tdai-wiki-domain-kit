@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.env
+token
+state/
+inbox/
+snapshots/
+knowledge-data/
+knowledge.db
+write_audit.jsonl
+compile_tx*.log
