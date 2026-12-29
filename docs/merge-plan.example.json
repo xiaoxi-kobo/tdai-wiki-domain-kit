@@ -1,0 +1,23 @@
+{
+  "_comment": "wiki_merge.py 合域收口计划示例：把多个细碎小域合并进固定大域，并保留原小域作为 frontmatter topic 展示分组。",
+  "merges": [
+    {
+      "target": "example-domain-a",
+      "sources": ["example-domain-b"],
+      "target_name": "合并后的大域 A",
+      "target_summary": "整合原 A/B 两个细分子域的全部稳定资产与结论（≤250字，供 TDAI 原生注入器准确选库）。",
+      "target_aliases": ["示例", "example", "example-b", "endpoint", "quota"],
+      "target_max_pages": 120,
+      "topic_map": {
+        "example-domain-a": "core",
+        "example-domain-b": "extensions"
+      },
+      "topic_labels": {
+        "core": "核心主题",
+        "extensions": "扩展主题"
+      },
+      "retire_sources": true
+    }
+  ],
+  "agents": ["agt-xxxxxxxx"]
+}

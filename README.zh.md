@@ -2,90 +2,71 @@
 
 # tdai-wiki-domain-kit
 
-把 **TDAI Knowledge (llm_wiki)** 跑成「多域知识库」的一套能力代码：判域路由、自动建域、拆域迁移、域内去重 GC、全库体检、MCP 读写服务、带快照/QA/回滚的 LLM 编译事务。
+把 **TDAI Knowledge (`llm_wiki`)** 打造成「多 AI 共享、原生自动注入与外部 MCP 统一读写」知识记忆系统的一套能力代码：统一写入网关、轻量 SQLite 语义/别名防重侧车、Merge Hint 编译防重、安全合域收口（N→1）、逻辑专题目录视图、域内/跨域去重 GC、只读体检、Inbox 重试闭环、带快照/QA/回滚的 LLM 编译事务。
 
-> 这是**能力**仓库：只有代码，没有数据、没有 wiki 内容、没有域名清单里的真实条目。全部在真实部署里跑过（Python 标准库为主，MCP 侧仅依赖 `mcp` + `uvicorn`），从部署里抽出来时把内部 ID / 主机 / 路径换成了环境变量与占位符。
-> 不是一键安装包：需要你自己有一个 TDAI Knowledge（KS）服务、一个域注册表 `domain_map.json` 和一个 OpenAI 兼容的 LLM 端点。
+> 这是**能力**仓库：只包含通用代码、文档、示例配置与自动化测试——**不包含任何真实数据、wiki 内容、个人 ID、主机名或密钥**。所有运行参数通过环境变量 / `.env` 注入（已被 `.gitignore` 严格忽略）。
 
-## 这是给谁用的
+## 核心架构演进（解决「物理域越拆越多、合域极难、双轨写入重复」）
 
-**默认是为 TDAI 写的。** 本项目直接对接 **TDAI（TencentDB-Agent-Memory）的 Knowledge / llm_wiki 服务**（下称 KS）：
+```mermaid
+flowchart TD
+    A1["TDAI 原生接入模型"] -->|"TDAI Core 自动抽 L1"| L1["pipeline/domain_router.py (过滤 + 标准化)"]
+    A2["外部 AI (Antigravity / Codex / Claude)"] -->|"MCP wiki_write()"| GW
+    L1 --> GW["mcp/gateway.py 统一写入网关"]
+    GW --> IDX["mcp/semantic_index.py 侧车索引 (精确标题/别名 + FTS5 + 可选增量向量)"]
+    IDX -->|"同域召回 → 注入 Merge Hint / 跨域 → 告警"| XW["mcp/xworker.py 事务编译 (锁 + 快照 + ingest + QA + 回滚)"]
+    XW --> TDAI["TDAI Knowledge (冻结 5~8 个粗粒度物理大域)"]
+    TDAI -->|"agent-fixed-asset 自动注入 (零改动)"| A1
+    TDAI -->|"MCP wiki_search(hybrid) / wiki_read / wiki_views"| A2
+    TDAI -->|"pipeline/wiki_views.py 按 topic 渲染分组 index.md"| UI["人类友好二级目录"]
+```
 
-- `domain_map.json` 里的 `wiki_id` 就是 TDAI Knowledge 的一个 wiki，一个域 = 一个独立 wiki；
-- 所有读写都走 TDAI 的 API：`kb.py` 封装的 `/wiki/create|get|ingest|raw/*|page/*|search`，以及 `/v3/meta/*`（agent 绑定）、`/v3/knowledge/*`；
-- `mcp/` 把 TDAI 的 `raw → ingest → wiki 页面` 流程包成多 AI 可用的 MCP 读写面；
-- `mcp/xworker.py` 的编译事务围绕 TDAI 的 `ingest` 状态机、`index.db`、`knowledge.db` 行来设计（快照/QA/回滚 + 重启 hub 刷索引缓存）；
-- `pipeline/domain_router.py`、`domain_autocreate.py` 从 TDAI 的 L1 原子记忆取原料。
-
-**TDAI 原版没有的部分，正是这个项目加在它上面的：** 多域注册表、域路由（写入方不判域）、自动建域/并入、拆域迁移、域内去重 GC、只读体检、多 AI 共用的 MCP 写入口、带快照/QA/回滚的编译事务。
-
-**通用部分可以搬到任何 wiki / 知识库。** 方法本身与 TDAI 无关，只要对方 wiki 能提供「域 = 隔离单元、raw 输入、编译产页、页面可枚举」这四个接口：
-
-| 能力 | 文件 | 与 TDAI 的耦合 |
-|---|---|---|
-| 判域路由（同题 → BM25 → LLM → inbox） | `mcp/router.py` | 只需替换 `wlib.k()` 的检索调用与页面字段 |
-| 批量判域 / 候选池 | `pipeline/domain_router.py` | 输入换成任意笔记/记忆源即可 |
-| 自动建域 / 并入裁决与硬护栏 | `pipeline/domain_autocreate.py` | 建库动作换成对方 wiki 的 create |
-| 拆域流程（复制 → 回读校验 → 删源，可重入） | `pipeline/wiki_split.py` | 页面 API 需可写可删可读回 |
-| 域内去重 GC / 全库体检 | `pipeline/wiki_gc.py`、`wiki_audit.py` | 页面列表 + frontmatter 约定 |
-| 编译事务（锁 → 快照 → 编译 → QA → 硬失败回滚） | `mcp/xworker.py`、`xcompile.py` | 需替换快照对象与「触发编译」API |
-
-也就是说：**买 TDAI 的人可以直接拿它补多域治理；不用 TDAI 的人可以只拿这几个模式，接到自己的 wiki 上。**
+1. **物理域冻结 + 逻辑专题视图**：物理 `wiki_id` 收敛为少数互斥大域（`TDAI_FREEZE_DOMAINS=1` 默认禁止自动裂变新库），人类浏览用的细分目录降级为页面 frontmatter `topic` 标签 + `wiki_views.py` 动态渲染的分组 `index.md` —— 以后拆/合目录只改标签，零迁库、零断链。
+2. **原生 L1 与外部 MCP 走同一条写入网关**：`pipeline/domain_router.py` 与 `mcp/server.py` 共享同一套 `mcp/router.py` + `mcp/gateway.py` + `mcp/xchain.py` 事务编译，彻底消除双轨判域不一致与裸 `ingest` 无回滚的问题。
+3. **写前侧车召回 + Merge Hint 引导小模型去重**：轻量 SQLite 侧车（`mcp/semantic_index.py`，纯标准库，千页仅 ~2MB 内存）在写入 raw 前召回精确标题、别名与语义相似页，向 raw 源头注入 Merge Hint，让底层混元 4-Flash 等编译器优先合并更新既有长青页，并把合并后的旧标题沉淀进 `aliases`。
+4. **补齐安全合域与 Inbox 闭环**：新增 `pipeline/wiki_merge.py`（碰撞正文/别名合并、路径消歧、防 `locked` 冻死、全量翻页防绑定截断、旧库冷备不删）与 `mcp/inbox_ops.py` / `wiki_inbox_resolve`（重跑路由、显式指派、归档）。
 
 ## 能力清单（文件 → 能力）
 
 | 文件 | 能力 | 输入 → 输出 |
 |---|---|---|
-| `pipeline/domain_router.py` | **L1 记忆批处理判域**：逐条判 `域 / skip / unsure / new:<slug>`，判不出的新主题进候选池 | L1 原子记忆 → 各域 `raw/sources/*.md` + `candidates.json` |
-| `pipeline/domain_autocreate.py` | **自动建域 / 并入**：同候选 slug ≥3 条才让 LLM 判 `merge / create / hold`；硬校验 slug 与重名；每轮最多建 1 个 | `candidates.json` → 新 wiki（+register+绑定）或并入现有域 |
-| `pipeline/wiki_split.py` | **拆域迁移**：按 plan 建新库、逐页复制→回读校验→从源库删、刷新结构与摘要、重写注册表；可重入 | `split_plan.json` → 多个域库 |
-| `pipeline/backfill_split.py` | 把超大 raw 按 `##` 小节切薄重跑（输出预算保护） | 域 wiki → 多个小 raw |
-| `pipeline/wiki_gc.py` | **域内去重 GC**：同名页、按月归档的「事实增量」source、近似同义页（entity 只认前缀差 1 字） | 单域页面 → 合并/删页计划（可 dry-run） |
-| `pipeline/wiki_audit.py` | **全库体检**（只读）：域内/跨域同名、近似标题/正文、断链（别域存在 vs 真缺）、DB 对账 | 数据目录 → 报告 |
-| `mcp/server.py` | **MCP 读写服务**：12 个 `wiki_*` 工具（跨域检索、读页、写 raw、触发编译、查状态、inbox、受保护删除） | AI 客户端 ↔ KS |
-| `mcp/router.py` | **在线写入判域**：全库同题 → 跨域 BM25 → LLM 分类（置信阈值）→ 多域同题择一 → 别名兜底 → unsure 进 inbox | 待写文档 → 域 slug / None |
-| `mcp/xworker.py` | **编译事务**：全局锁 → 快照（wiki/raw/index.db/DB 行）→ ingest → 轮询 → QA → 仅硬失败回滚 → 刷新主题索引 | 域 slug → 新页面或回滚 |
-| `mcp/xcompile.py` `xchain.py` `compile_pending.py` | 事务启动器 / cron 多域串行 / 每 30 分钟兜底 + `max_pages` 自适应抬高 | cron → 后台编译 |
-| `mcp/topic_index.py` | 全库页面主题索引（同题判定的第一信号） | 各域页面 → `state/topic_index.json` |
-| `mcp/wlib.py` | 共享底层：KS API、LLM 调用、注册表读取、审计、JSON 容错解析 | — |
-| `pipeline/kb.py` `pipeline/conv2wiki.py` | KS CLI / L1 抓取与 md 生成（两个子模块复用） | — |
+| `mcp/semantic_index.py` | **全库语义侧车索引**（纯标准库 SQLite + FTS5 + 别名 + 可选增量 Matryoshka 向量） | 各域页面 → `state/semantic_index.db` + 兼容 `topic_index.json` / 候选召回 / 跨域查重 / 虚拟视图 |
+| `mcp/gateway.py` | **统一写入网关**（MCP 与 L1 共用）：幂等保护、调用统一路由、注入 Merge Hint、跨域重复告警、覆盖备份 | 标准化文档 → `/wiki/raw/write` 或 `inbox/` |
+| `mcp/router.py` | **统一判域与候选路由**：精确标题/别名硬命中 → 侧车语义/词法 + 跨域 BM25 → LLM 分类 → 别名 `>=2` 兜底 | 待写文档 → 目标域 + 全库候选列表 |
+| `mcp/inbox_ops.py` | **Inbox 闭环处理**：查看、批量重跑路由、人工指派域、归档丢弃 | `inbox/*.json` → 写入 raw 或归档 |
+| `mcp/server.py` | **MCP 读写服务**：14 个 `wiki_*` 工具（新增混合检索 `mode=hybrid`、`wiki_views`、`wiki_inbox_resolve`） | AI 客户端 ↔ KS & 侧车 |
+| `mcp/xworker.py` `xcompile.py` `xchain.py` `compile_pending.py` | **编译事务与定时兜底**：全局锁 → 快照 → ingest → QA → 仅硬失败回滚 → 增量刷新侧车索引 | 待编译域 → 原子提交或回滚 |
+| `pipeline/domain_router.py` | **统一 L1 采集适配器**：过滤 `skip/howto` → 走 `mcp/router.py` + `mcp/gateway.py`（每片 ≤4 条 + Merge Hint）→ 触发 `xchain.py` 事务编译 | TDAI L1 原子记忆 → 各域 raw + 事务编译 |
+| `pipeline/wiki_merge.py` | **安全合域工具（N→1）**：碰撞合并、路径消歧、打 `topic` 标签、可选去 `locked`、全量翻页迁移 Agent 绑定、旧库冷备 | `merge_plan.json` → 收口大域 + 分组 `index.md` |
+| `pipeline/wiki_views.py` | **逻辑专题视图渲染**：按页面 frontmatter `topic` 生成二级分组 `wiki/index.md` | 单域/全库页面 → 分组 `index.md` |
+| `pipeline/wiki_gc.py` | **去重 GC**：同名/近似页合并自动保留旧标题至 `aliases`；`--semantic` 附加全库跨域查重报告 | 域页面 + 侧车 → 合并/查重报告 |
+| `pipeline/wiki_curator.py` | **周度体检**：空库、summary 超 250 字、全量翻页绑定漂移、raw 堆积、inbox 积压（环境变量驱动） | 域注册表 → 告警（健康静默） |
+| `pipeline/domain_autocreate.py` | **候选域治理**：默认 `TDAI_FREEZE_DOMAINS=1` / `--merge-only` 禁止新建物理域 | `candidates.json` → 并入现有域或挂起 |
+| `pipeline/wiki_split.py` `backfill_split.py` `wiki_audit.py` `kb.py` `conv2wiki.py` | 拆域迁移 / 大源切薄 / 只读全库审计 / KS 与 Meta CLI | — |
 
-## 核心设计点（给评审看）
-
-1. **写方不判域**：调用方只给内容 + 摘要，域由服务端判；判不准进 `inbox/`，不硬塞进错域。
-2. **编译器独占正文**：所有 AI 只写 raw，页面由 LLM 编译生成/合并；不让外部 AI 直写页面（否则各写一块、每次新开重复页）。
-3. **一次编译 = 一次事务**：全局 `flock`、整域快照、QA（新增/改写/删除、raw 是否被引用、断链率、缺字段、空壳页）、硬失败回滚（恢复文件 + 重启 hub 刷索引缓存）。
-4. **回滚只认两条硬失败**：`ingest != ready` 或 `no_effect`（零变化且 raw 未被引用）；其余只记 warning，避免阈值误杀。
-5. **域内保守合并、跨域不动**：GC 的自动合并只做确定性规则；接近但语义不同的页只报告。
-6. **域是物理隔离的**：一个域 = 一个独立 wiki；跨域同名不合并、wikilink 不跨域解析（这是取舍，也是可以被重设计的地方）。
-
-## 快速开始（要改的地方）
+## 快速开始与测试
 
 ```bash
-git clone <this repo> && cd tdai-wiki-domain-kit
-cp config.example.env .env        # 填 KS 地址/key、team/user id、LLM 端点、注册表路径
-cp docs/domain-map.example.json domain_map.json   # 改成你自己的域
-export KNOWLEDGE_SERVICE_KEY=... MEMORY_LLM_API_KEY=...   # 或都放 .env
-python3 pipeline/kb.py list       # 先确认 KS 通
-python3 pipeline/wiki_audit.py --wiki-root "$TDAI_WIKI_DATA_ROOT" --domain-map domain_map.json --db "$TDAI_KNOWLEDGE_DB"
-python3 pipeline/domain_router.py --dry-run
-python3 pipeline/wiki_gc.py --dry-run
-python3 mcp/server.py             # MCP 服务（须先把 Bearer token 写进 ./token，chmod 600）
-pip install -r requirements.txt   # mcp, uvicorn
+git clone https://github.com/xiaoxi-kobo/tdai-wiki-domain-kit.git && cd tdai-wiki-domain-kit
+cp config.example.env .env
+cp docs/domain-map.example.json domain_map.json
+
+# 运行全套单元测试 + 敏感信息防泄漏扫描（零外部依赖，Python 3.9+）
+python3 -m unittest discover -s tests -v
+
+# 离线/在线常用操作
+python3 pipeline/kb.py list
+python3 mcp/semantic_index.py rebuild          # 重建 SQLite 侧车（配了 Embedding 自动增量向量化）
+python3 pipeline/domain_router.py --dry-run    # 预演 L1 统一路由
+python3 pipeline/wiki_merge.py --plan docs/merge-plan.example.json --dry-run
+python3 pipeline/wiki_views.py --all --dry-run
+python3 pipeline/wiki_gc.py --dry-run --semantic
+python3 pipeline/wiki_curator.py
+
+# 启动 MCP 服务（需 mcp + uvicorn，并在 ./token 写入 600 权限 Bearer token）
+pip install -r requirements.txt
+python3 mcp/server.py
 ```
-
-**依赖与假设**
-
-- KS API 契约：`/wiki/{create,get,list,ingest,raw/*,page/*,search,update-meta}`、`/v3/meta/*`、`/v3/knowledge/*`（见 `kb.py`）。
-- `pipeline/*` 只用 Python 标准库；`mcp/*` 需要 `mcp`（FastMCP）与 `uvicorn`。
-- `wiki_audit.py` / `xworker.py` 假定你需要 `sudo` 读 docker 卷、重启 hub 容器（可用环境变量换路径/容器名；不用 docker 可改 `TDAI_WIKI_DATA_ROOT`/`TDAI_CONTAINER`）。
-- 域名、页面格式、`wiki/schema.md` 的写入规则属于部署内容，不在本仓库。
-
-## 明确未包含
-
-- 域清单的真实内容、页面、raw、审计数字（仓库只有示例 `domain_map.example.json`）。
-- hub 镜像侧补丁（`LLM_MAX_TOKENS`、`reasoning_effort`、文件标记解析、编译期 slug 去重）：它们在部署的 Dockerfile 补丁脚本里，不在本仓库；对应逻辑与坑见 `pipeline/` 注释与 `docs/DESIGN-NOTES.md`（待补）。
-- 任何 token / key / 内网地址。
 
 ## License
 

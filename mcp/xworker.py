@@ -557,7 +557,17 @@ def run(slug: str, job_id: str, trigger: str, force: bool = False) -> int:
         try:
             topic_index.refresh_domain(slug)
         except Exception as e:  # noqa: BLE001
-            wlib.log(f"[{job_id}] topic_index refresh failed: {e}")
+            wlib.log(f"[{job_id}] topic_index/semantic_index refresh failed: {e}")
+        if wlib.env_bool("TDAI_AUTO_RENDER_VIEWS", default=False):
+            try:
+                pipe_dir = Path(__file__).resolve().parent.parent / "pipeline"
+                if pipe_dir.is_dir() and str(pipe_dir) not in sys.path:
+                    sys.path.insert(0, str(pipe_dir))
+                import wiki_views  # noqa: E402
+
+                wiki_views.refresh_domain_index(slug, apply=True)
+            except Exception as e:  # noqa: BLE001
+                wlib.log(f"[{job_id}] wiki_views auto-render failed: {e}")
         wlib.log(f"[{job_id}] OK added={qa['n_added']} modified={qa['n_modified']} removed={qa['n_removed']} "
                  f"warnings={len(qa['warnings'])}")
         return 0

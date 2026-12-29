@@ -28,9 +28,15 @@ import os
 import re
 import sys
 import time
+from pathlib import Path
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+PIPE_DIR = Path(__file__).resolve().parent
+MCP_DIR = Path(os.environ.get("TDAI_MCP_DIR") or (PIPE_DIR.parent / "mcp"))
+for p in (str(PIPE_DIR), str(MCP_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
 import kb  # noqa: E402
+import wlib  # noqa: E402
 
 MAP_PATH = os.environ.get("TDAI_DOMAIN_MAP") or os.path.expanduser("~/.config/tdai-wiki/domain_map.json")
 STATE_PATH = os.path.expanduser("~/.config/tdai-wiki/gc_state.json")
@@ -83,20 +89,40 @@ def write_page(wid: str, ref: str, content: str, team: str) -> None:
             auth=True)
 
 
-def merge_bodies(bodies: list[str]) -> str:
-    """保留第一段（canonical 原文），把后面各页中 canonical 没有的整段并进去。"""
+def merge_bodies(bodies: list[str], extra_aliases: list[str] | None = None) -> str:
+    """保留第一页（canonical 原文），把后面各页中 canonical 没有的整段并进去，并把被合并标题写入 frontmatter aliases。"""
     base = bodies[0]
     have = {norm(p) for p in base.split("\n\n") if len(norm(p)) > 20}
     add: list[str] = []
+    aliases: list[str] = list(extra_aliases or [])
+    extra_sources: list[str] = []
     for b in bodies[1:]:
-        for para in b.split("\n\n"):
+        fm_b, body_b = wlib.parse_frontmatter(b)
+        if fm_b.get("title"):
+            aliases.append(str(fm_b["title"]))
+        if isinstance(fm_b.get("aliases"), list):
+            aliases.extend(str(x) for x in fm_b["aliases"])
+        if isinstance(fm_b.get("sources"), list):
+            extra_sources.extend(str(x) for x in fm_b["sources"])
+        for para in body_b.split("\n\n"):
             k = norm(para)
             if len(k) > 20 and k not in have:
                 have.add(k)
                 add.append(para.strip())
-    if not add:
-        return base
-    return base.rstrip() + "\n\n## 合并补充\n\n" + "\n\n".join(add) + "\n"
+    merged = base
+    if add:
+        merged = base.rstrip() + "\n\n## 合并补充\n\n" + "\n\n".join(add) + "\n"
+    base_fm, _ = wlib.parse_frontmatter(merged)
+    base_title_norm = norm(str(base_fm.get("title") or ""))
+    clean_aliases = [a.strip() for a in aliases if a and norm(a) != base_title_norm]
+    updates: dict = {}
+    if clean_aliases:
+        updates["aliases"] = clean_aliases
+    if extra_sources:
+        updates["sources"] = extra_sources
+    if updates:
+        merged = wlib.upsert_frontmatter(merged, updates)
+    return merged
 
 
 def main() -> int:
@@ -105,7 +131,10 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--aggressive", action="store_true",
-                    help="近似同义页也合并（内容不丢，会写进「合并补充」段）")
+                    help="近似同义页也合并（内容不丢，会写进「合并补充」段，并自动把旧标题写进 aliases）")
+    ap.add_argument("--semantic", action="store_true",
+                    help="附加全库语义侧车查重报告（含跨域重复与同义改写候选，只报不删）")
+    ap.add_argument("--semantic-threshold", type=float, default=0.84)
     ap.add_argument("--team", default=os.environ.get("TEAM_ID") or os.environ.get("TDAI_TEAM_ID") or "")
     a = ap.parse_args()
     dos = json.load(open(MAP_PATH, encoding="utf-8"))
@@ -159,7 +188,8 @@ def main() -> int:
                            + ", ".join(f"{(x.get('title'))}({x.get('path')})" for x in losers))
             if a.apply:
                 bodies = [read_page(wid, target["path"])] + [read_page(wid, x["path"]) for x in losers]
-                merged = merge_bodies([b for b in bodies if b])
+                dropped_titles = [str(x.get("title") or "") for x in losers if x.get("title")]
+                merged = merge_bodies([b for b in bodies if b], extra_aliases=dropped_titles)
                 if merged:
                     write_page(wid, target["path"], merged, a.team)
                 rm_pages(wid, [x["path"] for x in losers], a.team)
@@ -191,7 +221,8 @@ def main() -> int:
                            + ", ".join(f"{(x.get('title'))}" for x in losers))
             if a.apply:
                 bodies = [read_page(wid, target["path"])] + [read_page(wid, x["path"]) for x in losers]
-                merged = merge_bodies([b for b in bodies if b])
+                dropped_titles = [str(x.get("title") or "") for x in losers if x.get("title")]
+                merged = merge_bodies([b for b in bodies if b], extra_aliases=dropped_titles)
                 if merged:
                     write_page(wid, target["path"], merged, a.team)
                 rm_pages(wid, [x["path"] for x in losers], a.team)
@@ -241,13 +272,28 @@ def main() -> int:
                 actions.append(f"{slug}: 近似合并「{drop.get('title')}」→「{keep.get('title')}」({keep.get('path')})")
                 if a.apply:
                     bodies = [read_page(wid, keep["path"]), read_page(wid, drop["path"])]
-                    merged = merge_bodies([b for b in bodies if b])
+                    merged = merge_bodies([b for b in bodies if b], extra_aliases=[str(drop.get("title") or "")])
                     if merged:
                         write_page(wid, keep["path"], merged, a.team)
                     rm_pages(wid, [drop["path"]], a.team)
                     deleted_paths.update({keep["path"], drop["path"]})  # 两边都锁住，避免连环合并
                     stats["merged"] += 1
                     stats["deleted"] += 1
+
+    if a.semantic:
+        try:
+            import semantic_index  # noqa: E402
+
+            pairs = semantic_index.find_duplicate_pairs(min_similarity=a.semantic_threshold, include_cross_domain=True)
+            stats["semantic_pairs"] = len(pairs)
+            for pair in pairs[:25]:
+                tag = "跨域" if pair["cross_domain"] else "同域"
+                actions.append(
+                    f"[semantic/{tag} {pair['reason']}={pair['similarity']}] "
+                    f"[{pair['a']['domain']}]「{pair['a']['title']}」≈ [{pair['b']['domain']}]「{pair['b']['title']}」"
+                )
+        except Exception as exc:
+            problems.append(f"semantic_index 查重跳过：{exc}")
 
     mode = "APPLY" if a.apply else "DRY-RUN"
     summary = (f"[{mode}] 库 {stats['libs']} 个 / 页 {stats['pages']} / 重复组 {stats['groups']} / "

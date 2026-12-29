@@ -12,6 +12,8 @@
   - 判不准 → hold，等下批新记忆再判。
 
 护栏（都是踩过的坑）：
+  - 冻结域模式（推荐默认，TDAI_FREEZE_DOMAINS=1 或 --merge-only）：禁止自动新建物理 wiki，
+    只允许 merge 并入现有大域或 hold 留待人工复核，从根源避免域数量膨胀；
   - 建库上限：每次运行最多建 --max-create 个（默认 1），防止一夜冒出一堆垃圾域；
   - 绑定默认只绑 ROUTER_AGENT：agent-fixed-asset/set 是整表替换，多绑要显式传 --bind；
   - 写 domain_map.json 前先备份成 domain_map.json.bak-<时间戳>；
@@ -108,7 +110,14 @@ def fetch_full_texts(ids: set[str]) -> dict[str, str]:
     return got
 
 
-def judge(domains: dict, slug: str, group: list[dict], texts: dict[str, str]) -> dict:
+def judge(
+    domains: dict,
+    slug: str,
+    group: list[dict],
+    texts: dict[str, str],
+    *,
+    merge_only: bool = False,
+) -> dict:
     spec = "\n".join(
         f"- {s}｜{d.get('name')}｜{d.get('summary')}｜别名：{'、'.join(d.get('aliases') or [])}"
         for s, d in domains.items()
@@ -153,6 +162,9 @@ def judge(domains: dict, slug: str, group: list[dict], texts: dict[str, str]) ->
         if any(norm(data["name"]) == norm(d.get("name")) for d in domains.values()):
             data["action"] = "hold"
             data["why"] = (data.get("why") or "") + "|guard:dup-name"
+    if data["action"] == "create" and merge_only:
+        data["action"] = "hold"
+        data["why"] = (data.get("why") or "") + "|guard:domains-frozen"
     if data["action"] == "merge" and data["domain"] not in domains:
         data["action"] = "hold"
     return data
@@ -222,7 +234,15 @@ def main() -> None:
     ap.add_argument("--max-create", type=int, default=MAX_CREATE)
     ap.add_argument("--max-judge", type=int, default=MAX_JUDGE_PER_RUN)
     ap.add_argument("--bind", nargs="*", default=DEFAULT_BIND)
+    ap.add_argument(
+        "--merge-only",
+        action="store_true",
+        default=os.environ.get("TDAI_FREEZE_DOMAINS", "1").strip().lower() in ("1", "true", "yes", "on"),
+        help="冻结物理域：禁止 create 新库，仅允许 merge 到现有域或 hold（默认由 TDAI_FREEZE_DOMAINS=1 开启）",
+    )
+    ap.add_argument("--allow-create", action="store_true", help="显式解除冻结，允许新建物理域")
     a = ap.parse_args()
+    merge_only = bool(a.merge_only and not a.allow_create)
 
     domains = {k: v for k, v in R.load_json(MAP_PATH, {}).items() if v.get("wiki_id")}
     cand: dict = R.load_json(CAND_PATH, {"new_domains": []})
@@ -254,7 +274,7 @@ def main() -> None:
     for slug, group in todo[:a.max_judge]:
         C.log(f"\n== {slug}（{len(group)} 条）==")
         try:
-            decision = judge(domains, slug, group, texts)
+            decision = judge(domains, slug, group, texts, merge_only=merge_only)
         except Exception as e:
             C.log(f"  判定失败：{e}")
             continue

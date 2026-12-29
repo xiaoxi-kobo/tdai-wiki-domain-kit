@@ -1,11 +1,32 @@
-__pycache__/
-*.pyc
+# Runtime secrets, configs, and local state — NEVER commit these!
 .env
+.env.*
+!.env.example
 token
+*.token
+domain_map.json
+split_plan.json
+merge_plan.json
+candidates.json
+agents.json
+
+# Local runtime directories & databases
 state/
 inbox/
 snapshots/
+backups/
 knowledge-data/
-knowledge.db
-write_audit.jsonl
-compile_tx*.log
+*.db
+*.db-wal
+*.db-shm
+*.jsonl
+*.log
+*.bak*
+
+# Python / OS artifacts
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store

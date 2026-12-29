@@ -1,54 +1,64 @@
 #!/usr/bin/env python3
-"""domain_router.py — L1 原子记忆 → 按「域」分拣进各自的 wiki（第一档自动化）。
+"""domain_router.py — L1 原子记忆 → 统一写入网关（与 MCP wiki_write 共用同一套路由、防重与事务编译）。
 
-为什么不是改 conv2wiki.py：它把 L1 塞进固定的「个人 + 团队」两个库，越写越大。
-这里改成读 domain_map.json 的域清单，让模型逐条判域，一条记忆只进一个域库。
-
-判定原则（写死在 prompt 里）：
-  - 只收「是什么」：资产 / 服务 / 仓库 / 配置事实 / 端点 / 纪律；不收操作步骤与排障过程
-  - 判不出 → unsure（进 candidates，不硬塞）
-  - 明显不属于现有任何域 → new:<slug>（只记录候选，**不自动建库**，等人工/第二档）
+升级后的核心设计：
+  1. 过滤阶段：先过滤掉操作步骤/排障流水/寒暄（skip / howto），只保留「是什么」类稳定事实，
+     同时为每条事实提炼简短标题与逻辑专题提示；
+  2. 统一路由：直接调用 mcp/router.py（与 MCP wiki_write 共用同一套精确标题/别名 → 语义侧车 →
+     跨域 BM25 → LLM → 别名>=2 兜底），彻底消除 L1 与 MCP 两套判域不一致的问题；
+  3. 统一写入与防重：按每域 CHUNK=4 打包后经 mcp/gateway.py 写入 raw，自动注入 Merge Hint，
+     引导底层混元 4-Flash 优先合并更新已有页面；
+  4. 事务编译：默认拉起脱离终端的 mcp/xchain.py（快照→ingest→QA→失败回滚→刷侧车索引），
+     不再裸调无保护的 /wiki/ingest；也可用 --no-compile 交给定时 compile_pending.py 收口；
+  5. 冻结物理域保护：TDAI_FREEZE_DOMAINS=1（默认）时，判不准的条目统一进共享 inbox，不触发新域候选裂变。
 
 用法：
-  ./domain_router.py --dry-run        只打印路由结果
-  ./domain_router.py --apply          推 raw 并触发 ingest
-  ./domain_router.py --apply --limit 200
+  ./domain_router.py --dry-run
+  ./domain_router.py --apply [--no-compile] [--limit 200]
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import subprocess
 import sys
-import time
 from collections import defaultdict
 from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import conv2wiki as C  # noqa: E402  复用 fetch_l1 / llm_chat / log
-import kb  # noqa: E402
+PIPE_DIR = Path(__file__).resolve().parent
+MCP_DIR = Path(os.environ.get("TDAI_MCP_DIR") or (PIPE_DIR.parent / "mcp"))
+for p in (str(PIPE_DIR), str(MCP_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import conv2wiki as C  # noqa: E402
+import gateway  # noqa: E402
+import router as mcp_router  # noqa: E402
+import wlib  # noqa: E402
 
 MAP_PATH = os.environ.get("TDAI_DOMAIN_MAP") or os.path.expanduser("~/.config/tdai-wiki/domain_map.json")
-STATE_PATH = os.path.expanduser("~/.config/tdai-wiki/domain_state.json")
-CAND_PATH = os.path.expanduser("~/.config/tdai-wiki/candidates.json")
+STATE_PATH = os.environ.get("TDAI_ROUTER_STATE") or os.path.expanduser("~/.config/tdai-wiki/domain_state.json")
+CAND_PATH = os.environ.get("ROUTER_CAND_PATH") or os.path.expanduser("~/.config/tdai-wiki/candidates.json")
 
 AGENT = os.environ.get("ROUTER_AGENT") or os.environ.get("TDAI_AGENT_ID") or ""
 USER = os.environ.get("ROUTER_USER") or os.environ.get("TDAI_USER_ID") or ""
 TEAM = os.environ.get("ROUTER_TEAM") or os.environ.get("TDAI_TEAM_ID") or ""
-BATCH = 10   # 一次判域的条数
-CHUNK = 4    # 一个源文件塞几条：>=8 条时 generate 打满 32768 思考、出不了正文
+AGENT_LABEL = os.environ.get("DEFAULT_AGENT_LABEL") or AGENT or "assistant"
+BATCH = 10
+CHUNK = 4
 
-SYSTEM = """你是团队知识库的「域分类器」。给你一份域清单（域名 + 摘要 + 别名）和若干条记忆，\
-把每条记忆分派到唯一一个域。
+FILTER_SYSTEM = """你是知识库 L1 事实过滤器。给你若干条原子记忆，判断每条是否属于值得沉淀进 Wiki 的「是什么」类事实。
 
 规则：
-1. 只收「是什么」类事实：资产、服务、仓库、配置、端点、额度、纪律、稳定结论。
-   操作步骤、排障过程、命令流水、一次性决定理由 → 不收，判 "skip"。
-2. 判不准就给 "unsure"，不要硬塞。
-3. 明显不属于任何现有域、但本身是「是什么」类事实 → 给 "new:<英文短slug>"（只提候选，不建库）。
-4. 一条记忆只归一个域；若横跨两域，选读者最常从那里找起的那一个。
+1. keep = 「是什么」类稳定事实：资产、服务、仓库、配置、端口/域名、架构决策、额度、纪律、稳定结论。
+   若为 keep，同时给出一个精炼标题 title（≤20字，尽量复用实体名/服务名）和简短摘要 summary（≤40字）。
+2. skip = 操作步骤、排障流水、临时命令、寒暄、无信息量、一次性过程。
 
-只输出 JSON：{"items":[{"id":"<记忆id>","domain":"<域名|skip|unsure|new:slug>","why":"<10字内>"}]}"""
+只输出 JSON：
+{"items":[{"id":"<记忆id>","decision":"keep|skip","title":"<实体或主题标题>","summary":"<一句话摘要>","why":"<10字内>"}]}"""
 
 
 def _text(it: dict) -> str:
@@ -63,50 +73,63 @@ def load_json(path, default):
 
 
 def save_json(path, data):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    json.dump(data, open(tmp, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = str(path) + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
 
 
-def route_batch(domains: dict, batch: list[dict]) -> dict:
-    spec = "\n".join(
-        f"- {slug}｜{d['name']}｜{d['summary']}｜别名：{'、'.join(d.get('aliases', []))}"
-        for slug, d in domains.items() if d.get("wiki_id")
-    )
-    lines = "\n".join(f"[{i['id']}] {_text(i)[:600]}" for i in batch)
-    prompt = f"域清单：\n{spec}\n\n记忆：\n{lines}"
-    model = os.environ.get("ROUTER_MODEL") or "glm-5.3-flash"
-    # glm-5.3 系列的思考 token 计入 max_tokens，给少了正文直接是空的（实测 4000 全被吃掉）
-    raw = C.llm_chat(SYSTEM, prompt, model=model, max_tokens=12000)
-    out: dict = {}
+def _fallback_title(text: str) -> str:
+    first = text.splitlines()[0].split("。")[0].strip()
+    return first[:40] or "未命名事实"
+
+
+def filter_fact_batch(batch: list[dict], *, use_llm: bool = True) -> dict[str, dict[str, str]]:
+    """一批 L1 记忆 → {id: {decision, title, summary, why}}。LLM 失败时保守 keep 以防漏记。"""
+    if not use_llm:
+        return {
+            str(it.get("id")): {
+                "decision": "keep",
+                "title": _fallback_title(_text(it)),
+                "summary": _text(it)[:80],
+                "why": "no_llm",
+            }
+            for it in batch
+        }
+
+    lines = "\n".join(f"[{i.get('id')}] {_text(i)[:600]}" for i in batch)
+    model = wlib.router_model()
+    out: dict[str, dict[str, str]] = {}
     try:
-        data = C._parse_json_loose(raw)
-        out = {str(it.get("id")): str(it.get("domain") or "unsure")
-               for it in (data.get("items") or []) if it.get("id")}
-    except Exception:
-        out = {}
-    if len(out) < len(batch):
-        C.log(f"  批次缺 {len(batch) - len(out)} 条结果，回落关键词判定")
-        for it in batch:
-            if str(it.get("id")) in out:
+        raw = C.llm_chat(FILTER_SYSTEM, f"记忆：\n{lines}", model=model, max_tokens=12000)
+        data = wlib.parse_json_loose(raw)
+        for row in data.get("items") or []:
+            rid = str(row.get("id") or "").strip()
+            if not rid:
                 continue
-            out[str(it.get("id"))] = keyword_route(domains, _text(it))
+            dec = str(row.get("decision") or "keep").strip().lower()
+            out[rid] = {
+                "decision": "skip" if dec == "skip" else "keep",
+                "title": str(row.get("title") or "").strip(),
+                "summary": str(row.get("summary") or "").strip(),
+                "why": str(row.get("why") or "")[:40],
+            }
+    except Exception as exc:
+        C.log(f"  L1 过滤 LLM 失败，回落默认保留：{type(exc).__name__}: {str(exc)[:180]}")
+
+    for it in batch:
+        rid = str(it.get("id"))
+        if rid not in out:
+            t = _text(it)
+            out[rid] = {"decision": "keep", "title": _fallback_title(t), "summary": t[:80], "why": "fallback"}
+        elif not out[rid].get("title"):
+            out[rid]["title"] = _fallback_title(_text(it))
     return out
 
 
-def keyword_route(domains: dict, text: str) -> str:
-    """LLM 没给出结果时的兜底：按别名命中次数判域，0 命中给 unsure。"""
-    best, best_hits = "unsure", 0
-    for slug, d in domains.items():
-        hits = sum(1 for a in d.get("aliases", []) if a and a.lower() in text.lower())
-        if hits > best_hits:
-            best, best_hits = slug, hits
-    return best
-
-
 def chunked(seq: list, n: int) -> list[list]:
-    return [seq[i:i + n] for i in range(0, len(seq), n)] or []
+    return [seq[i: i + n] for i in range(0, len(seq), n)] or []
 
 
 def build_md(domain_cfg: dict, items: list[dict], session: str) -> str:
@@ -114,107 +137,212 @@ def build_md(domain_cfg: dict, items: list[dict], session: str) -> str:
     lines = [
         f"# {domain_cfg['name']} · 事实增量 {day}",
         "",
-        f"> 来源：AI 助手（{AGENT}）；原始会话 {session}；采集时间 {day}。",
+        f"> 来源：{AGENT_LABEL}（{AGENT or 'l1-agent'}）；原始会话 {session}；采集时间 {day}。",
         "> 本文件只收「是什么」类事实（资产/服务/仓库/端点/配置/纪律），操作步骤与排障过程不在此处。",
         "",
     ]
     for it in items:
         body = _text(it).strip()
-        lines.append(f"## {body.split('。')[0][:60]}")
+        heading = (it.get("_title") or _fallback_title(body))[:60]
+        lines.append(f"## {heading}")
         lines.append("")
         lines.append(body)
         lines.append("")
-        lines.append(f"（来源：{AGENT} / {it.get('id')}）")
+        lines.append(f"（来源：{AGENT_LABEL} / {it.get('id')}）")
         lines.append("")
     return "\n".join(lines)
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser()
+def _sync_wlib_env() -> None:
+    """确保共享的 wlib 使用与当前 pipeline 一致的域注册表与团队/用户 ID。"""
+    wlib.DOMAIN_MAP = Path(MAP_PATH)
+    if TEAM:
+        wlib.TEAM = TEAM
+    if USER:
+        wlib.USER = USER
+
+
+def trigger_transactional_compile() -> bool:
+    """脱离终端拉起 mcp/xchain.py，串行对所有 uploaded 域执行事务编译（快照→ingest→QA→失败回滚）。"""
+    xchain = MCP_DIR / "xchain.py"
+    if not xchain.is_file():
+        C.log(f"未找到 {xchain}，请由 compile_pending.py 定时编译")
+        return False
+    wlib._touch_dirs()
+    log_path = MCP_DIR / "compile_tx_worker.log"
+    lf = open(log_path, "a", encoding="utf-8")
+    try:
+        subprocess.Popen(
+            [sys.executable, str(xchain)],
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=lf,
+            start_new_session=True,
+            cwd=str(MCP_DIR),
+        )
+        return True
+    finally:
+        lf.close()
+
+
+def route_l1_items(
+    items: list[dict[str, Any]],
+    *,
+    use_llm: bool = True,
+    use_embeddings: bool = True,
+    use_ks_search: bool = True,
+) -> dict[str, Any]:
+    """过滤 + 统一路由一批 L1 记忆，返回 {routed, unsure_items, skipped}（纯逻辑，便于单测）。"""
+    _sync_wlib_env()
+    routed: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    unsure_items: list[dict[str, Any]] = []
+    skipped = 0
+
+    for i in range(0, len(items), BATCH):
+        batch = items[i: i + BATCH]
+        filtered = filter_fact_batch(batch, use_llm=use_llm)
+        for it in batch:
+            rid = str(it.get("id"))
+            meta = filtered.get(rid) or {"decision": "keep", "title": _fallback_title(_text(it)), "summary": ""}
+            if meta.get("decision") == "skip":
+                skipped += 1
+                continue
+            title = meta.get("title") or _fallback_title(_text(it))
+            summary = meta.get("summary") or _text(it)[:120]
+            body = _text(it)
+            tr: dict[str, Any] = {}
+            r = mcp_router.route(
+                title,
+                body,
+                summary,
+                use_llm=use_llm,
+                use_embeddings=use_embeddings,
+                use_ks_search=use_ks_search,
+                trace=tr,
+            )
+            enriched = dict(it, _title=title, _summary=summary, _route=r, _trace=tr)
+            if r.get("domain"):
+                routed[r["domain"]].append(enriched)
+            else:
+                unsure_items.append(enriched)
+
+    return {"routed": dict(routed), "unsure_items": unsure_items, "skipped": skipped}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Unified L1 -> Wiki domain router")
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--limit", type=int, default=300)
     ap.add_argument("--all", action="store_true")
+    ap.add_argument("--no-llm", action="store_true")
+    ap.add_argument("--no-embed", action="store_true")
+    ap.add_argument("--no-compile", action="store_true", help="只写 raw，不立即拉起 xchain（交给定时 compile_pending）")
     a = ap.parse_args()
 
+    _sync_wlib_env()
     domains = {k: v for k, v in load_json(MAP_PATH, {}).items() if v.get("wiki_id")}
     if not domains:
-        raise SystemExit("domain_map.json 里没有可用域（先跑 build_domains.py）")
+        raise SystemExit("domain_map.json 里没有可用域")
+
     state = load_json(STATE_PATH, {"cursor": None})
     since = None if a.all else state.get("cursor")
-
     items = C.fetch_l1(AGENT, USER, TEAM, since, a.limit)
     if not items:
         C.log("L1 无新条目")
-        return
+        return 0
     C.log(f"L1 新条目 {len(items)}（游标 {since or '全量'}）")
 
-    routed: dict[str, list[dict]] = defaultdict(list)
-    skip = unsure = 0
-    candidates: list[dict] = []
-    for i in range(0, len(items), BATCH):
-        batch = items[i:i + BATCH]
-        try:
-            res = route_batch(domains, batch)
-        except Exception as e:
-            C.log(f"分批失败（{i}）：{e}")
-            res = {}
-        for it in batch:
-            d = res.get(str(it.get("id")), "unsure")
-            if d in domains:
-                routed[d].append(it)
-            elif d == "skip":
-                skip += 1
-            elif d.startswith("new:"):
-                # 存全文（截 2000 字）：第二档建库/并入时要拿它生成页面，只留 200 字写不出内容
-                candidates.append({"id": it.get("id"), "candidate": d[4:],
-                                   "text": _text(it)[:2000], "created_at": it.get("created_at"),
-                                   "status": "pending"})
-            else:
-                unsure += 1
+    res = route_l1_items(items, use_llm=not a.no_llm, use_embeddings=not a.no_embed)
+    routed = res["routed"]
+    unsure_items = res["unsure_items"]
+    skipped = res["skipped"]
+    C.log(
+        "统一路由结果："
+        + ("、".join(f"{k}={len(v)}" for k, v in sorted(routed.items())) or "无")
+        + f"；skip={skipped} unsure={len(unsure_items)}"
+    )
 
-    C.log("路由结果：" + "、".join(f"{k}={len(v)}" for k, v in sorted(routed.items())) +
-          f"；skip={skip} unsure={unsure} new候选={len(candidates)}")
-
-    if candidates:
-        old = load_json(CAND_PATH, {"new_domains": []})
-        old["new_domains"] = (old.get("new_domains") or []) + candidates
-        old["updated_at"] = datetime.now(timezone.utc).isoformat()
-        save_json(CAND_PATH, old)
-
+    session = os.environ.get("ROUTER_SESSION", "agent:main")
     if a.dry_run or not a.apply:
         for slug, its in routed.items():
             print(f"\n=== {slug}（{len(its)} 条）===")
-            print(build_md(domains[slug], its, os.environ.get("ROUTER_SESSION", "agent:main"))[:1200])
+            print(build_md(domains[slug], its, session)[:1200])
+        if unsure_items:
+            print(f"\n=== unsure -> inbox（{len(unsure_items)} 条）===")
+            for u in unsure_items[:10]:
+                print(f"  - [{u.get('id')}] {u.get('_title')} ({(u.get('_route') or {}).get('why')})")
         print("\n（dry-run：未写入）")
-        return
+        return 0
 
-    pushed = 0
-    stamp = datetime.now().strftime('%Y%m%d-%H%M')
+    # 1) 判不准条目：冻结模式下统一落共享 inbox；未冻结时仍记 candidates 兼容旧流程
+    frozen = wlib.freeze_domains_enabled()
+    if unsure_items:
+        for u in unsure_items:
+            gateway._save_to_inbox(
+                title=u.get("_title") or _fallback_title(_text(u)),
+                summary=u.get("_summary") or "",
+                author=AGENT_LABEL,
+                content=_text(u),
+                route_result=u.get("_route") or {},
+                trace=u.get("_trace") or {},
+                source_kind="l1",
+            )
+        if not frozen:
+            old = load_json(CAND_PATH, {"new_domains": []})
+            extra = [
+                {
+                    "id": u.get("id"),
+                    "candidate": wlib.slugify(u.get("_title") or "unsure", 30) or "unsure",
+                    "text": _text(u)[:2000],
+                    "created_at": u.get("created_at"),
+                    "status": "pending",
+                }
+                for u in unsure_items
+            ]
+            old["new_domains"] = (old.get("new_domains") or []) + extra
+            old["updated_at"] = datetime.now(timezone.utc).isoformat()
+            save_json(CAND_PATH, old)
+
+    # 2) 按域分片（每片 ≤ CHUNK 条），全部经统一 gateway 写入 raw（自动注入 Merge Hint + 审计）
+    pushed_domains = 0
+    stamp = datetime.now().strftime("%Y%m%d-%H%M")
     for slug, its in routed.items():
         cfg = domains[slug]
-        # 一个文件最多 CHUNK 条：ingest 的 generate 阶段会打满 max_tokens，源太大就「未生成任何合法 wiki 页」
-        files = [{"filename": f"infra-{slug}-{stamp}-{n + 1}.md",
-                  "content": build_md(cfg, chunk, os.environ.get("ROUTER_SESSION", "agent:main")), "encoding": "utf8"}
-                 for n, chunk in enumerate(chunked(its, CHUNK))]
-        if not files:
-            continue
-        for i in range(0, len(files), 10):  # 413 too many files (max 10)
-            kb.call("/wiki/raw/write", {"team_id": TEAM, "wiki_id": cfg["wiki_id"],
-                                        "files": files[i:i + 10]}, auth=True)
-        try:
-            kb.call("/wiki/ingest", {"wiki_id": cfg["wiki_id"], "team_id": TEAM, "on_busy": "replace"}, auth=True)
-            pushed += 1
-            C.log(f"已推 {slug} → {len(files)} 个源文件，触发 ingest")
-        except SystemExit as e:
-            C.log(f"ingest {slug} 跳过：{e}")
-        time.sleep(1)
+        chunks = chunked(its, CHUNK)
+        for n, ch in enumerate(chunks):
+            chunk_title = " / ".join(x.get("_title") or "" for x in ch if x.get("_title"))[:80] or cfg["name"]
+            chunk_summary = "；".join(x.get("_summary") or "" for x in ch if x.get("_summary"))[:300]
+            md = build_md(cfg, ch, session)
+            fn = f"l1-{slug}-{stamp}-{n + 1}.md"
+            idemp = f"l1:{slug}:{'-'.join(str(x.get('id')) for x in ch)}"
+            gateway.write_document(
+                title=chunk_title,
+                content=md,
+                author=AGENT_LABEL,
+                summary=chunk_summary,
+                domain=slug,
+                filename=fn,
+                source_kind="l1",
+                idempotency_key=idemp,
+                use_llm=False,
+                use_embeddings=not a.no_embed,
+                use_ks_search=False,
+            )
+        pushed_domains += 1
+        C.log(f"已通过统一网关推 {slug} → {len(chunks)} 个源文件（含 Merge Hint）")
+
+    # 3) 走事务编译链（xchain → xworker 快照/QA/回滚），告别无保护裸 ingest
+    if pushed_domains and not a.no_compile:
+        ok = trigger_transactional_compile()
+        C.log(f"已触发事务编译链 xchain（ok={ok}）")
 
     state["cursor"] = items[-1].get("created_at")
     state["last_run"] = datetime.now(timezone.utc).isoformat()
     save_json(STATE_PATH, state)
-    C.log(f"游标推进到 {state['cursor']}，推送域 {pushed} 个")
+    C.log(f"游标推进到 {state['cursor']}，推送域 {pushed_domains} 个，inbox {len(unsure_items)} 条")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

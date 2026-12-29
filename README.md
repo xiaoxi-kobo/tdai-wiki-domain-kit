@@ -2,89 +2,51 @@
 
 # tdai-wiki-domain-kit
 
-Capability code for running **TDAI Knowledge (llm_wiki)** as a **multi-domain knowledge base**: domain routing, auto domain creation, domain splitting, in-domain dedupe/GC, full-library audit, an MCP read/write service, and a transactional LLM compile pipeline with snapshot / QA / rollback.
+Capability code for running **TDAI Knowledge (`llm_wiki`)** as a **unified multi-AI memory & wiki system** compatible with both TDAI-native automatic injection (`agent-fixed-asset` + L1) and external MCP clients: unified write gateway, lightweight SQLite semantic/alias sidecar, Merge Hint anti-duplication, safe N→1 domain consolidation, virtual topic views, inbox resolution, dedupe GC, read-only audit, and transactional LLM compilation with snapshot / QA / rollback.
 
-> This is a **capability** repo: code only — no data, no wiki content, no real domain entries. It ran in a real deployment (mostly Python stdlib; the MCP side needs only `mcp` + `uvicorn`). Internal IDs / hosts / paths were replaced with env vars and placeholders when extracting it.
-> It is not a one-click installer: you need a TDAI Knowledge (KS) service, a `domain_map.json` registry, and an OpenAI-compatible LLM endpoint.
+> **Capability-only repository**: code, docs, example configs, and unit tests only — **zero real data, wiki content, personal IDs, private hosts, or credentials**. All deployment parameters come from environment variables or a gitignored `.env`.
 
-## Who it is for
+## Architecture Overview
 
-**Built for TDAI first.** This project talks directly to **TDAI (TencentDB-Agent-Memory)'s Knowledge / llm_wiki service** (KS):
-
-- a `wiki_id` in `domain_map.json` is one TDAI Knowledge wiki — one domain = one isolated wiki;
-- all reads/writes go through TDAI APIs: `/wiki/create|get|ingest|raw/*|page/*|search` (wrapped by `kb.py`), plus `/v3/meta/*` (agent binding) and `/v3/knowledge/*`;
-- `mcp/` wraps TDAI's `raw → ingest → wiki page` loop into an MCP surface shared by multiple AIs;
-- the compile transaction in `mcp/xworker.py` is built around TDAI's `ingest` state machine, `index.db` and the `knowledge.db` row (snapshot / QA / rollback + hub restart to refresh the cached index);
-- `pipeline/domain_router.py` and `domain_autocreate.py` take TDAI L1 atomic memories as input.
-
-**What stock TDAI does not have — exactly what this project adds:** a multi-domain registry, write-side routing (writers never pick a domain), auto create/merge of domains, domain split/migration, in-domain dedupe GC, read-only audit, a shared MCP write surface for many AIs, and a transactional compile pipeline with snapshot / QA / rollback.
-
-**The generic parts port to any wiki / knowledge base.** The methods do not depend on TDAI — the target only needs four interfaces: *domain = isolated unit, raw input, compile-to-pages, enumerable pages*:
-
-| Capability | Files | Coupling to TDAI |
-|---|---|---|
-| Write routing (same-title → BM25 → LLM → inbox) | `mcp/router.py` | replace the search call in `wlib.k()` and the page fields |
-| Batch routing / candidate pool | `pipeline/domain_router.py` | swap in any note/memory source |
-| Auto create/merge with hard guards | `pipeline/domain_autocreate.py` | replace create-wiki with the target's create API |
-| Domain split (copy → read-back verify → delete source, re-entrant) | `pipeline/wiki_split.py` | page API must allow write / read-back / delete |
-| In-domain dedupe GC / full audit | `pipeline/wiki_gc.py`, `wiki_audit.py` | page list + frontmatter conventions |
-| Compile transaction (lock → snapshot → compile → QA → hard-fail rollback) | `mcp/xworker.py`, `xcompile.py` | replace the snapshot objects and the "trigger compile" API |
-
-In short: **TDAI users can drop this in to add multi-domain governance; non-TDAI users can take the patterns and wire them to their own wiki.**
-
-## Capability map (file → what it does)
-
-| File | Capability | Input → Output |
-|---|---|---|
-| `pipeline/domain_router.py` | **Batch routing of L1 memories** into `domain / skip / unsure / new:<slug>`; unseen topics go to a candidate pool | L1 atomic memories → per-domain `raw/sources/*.md` + `candidates.json` |
-| `pipeline/domain_autocreate.py` | **Auto create / merge domain**: ≥3 candidates per slug, LLM decides `merge / create / hold`; hard slug/name guards; at most one create per run | candidates → new wiki (+register+bind) or merge into an existing domain |
-| `pipeline/wiki_split.py` | **Domain split/migration**: create new wikis, copy pages → read-back verify → delete from source, refresh structure & summaries, rewrite registry; re-entrant | `split_plan.json` → multiple domain wikis |
-| `pipeline/backfill_split.py` | Split oversized raw files by `##` and re-ingest (output-budget guard) | domain wiki → smaller raws |
-| `pipeline/wiki_gc.py` | **In-domain dedupe/GC**: same-title pages, monthly "fact increment" sources, near-synonym pages (entity only by prefix+1 char) | one domain → merge/delete plan (dry-run supported) |
-| `pipeline/wiki_audit.py` | **Full audit** (read-only): in/cross-domain duplicate titles, near titles/bodies, dangling links (other-domain vs missing), DB page_count reconciliation | data dir → report |
-| `mcp/server.py` | **MCP service**: 12 `wiki_*` tools (cross-domain search, read, raw write, trigger compile, status, inbox, guarded delete) | AI client ↔ KS |
-| `mcp/router.py` | **Online write routing**: global same-title match → cross-domain BM25 → LLM classify (confidence threshold) → multi-domain tie-break → alias fallback → inbox on unsure | document → domain slug / None |
-| `mcp/xworker.py` | **Compile transaction**: global lock → snapshot (wiki/raw/index.db/DB row) → ingest → poll → QA → rollback only on hard failure → refresh topic index | domain slug → new pages or rollback |
-| `mcp/xcompile.py` `xchain.py` `compile_pending.py` | launcher / cron multi-domain serial run / 30-min watchdog + adaptive `max_pages` | cron → background compile |
-| `mcp/topic_index.py` | Global page-topic index (first signal for same-topic matching) | pages → `state/topic_index.json` |
-| `mcp/wlib.py` | Shared layer: KS API, LLM calls, registry access, audit, tolerant JSON parsing | — |
-| `pipeline/kb.py` `pipeline/conv2wiki.py` | KS CLI / L1 fetch + markdown generation (shared helpers) | — |
-
-## Design points worth reviewing
-
-1. **Writers never pick a domain** — server-side routing; when unsure, the document goes to `inbox/` rather than a wrong domain.
-2. **Only the compiler edits pages** — every AI writes raw sources; pages are generated/merged by the LLM compile step.
-3. **One compile = one transaction** — global `flock`, per-domain snapshot, QA (added/modified/removed, raw referenced, dangling-link rate, missing fields, stubs), rollback on hard failure (restore files + restart hub to refresh cached index).
-4. **Rollback only on two hard failures** — `ingest != ready`, or `no_effect` (zero diff and raw unreferenced); everything else is warning-only to avoid false rollbacks.
-5. **Conservative merge in-domain, none across domains** — GC auto-merges only deterministic cases; near-synonyms are reported.
-6. **Domains are physically isolated** — one domain = one wiki; cross-domain same-title pages are not merged and wikilinks do not resolve across domains (a deliberate trade-off, and a place to redesign).
-
-## Quick start (things to change)
-
-```bash
-git clone <this repo> && cd tdai-wiki-domain-kit
-cp config.example.env .env        # KS url/key, team/user ids, LLM endpoint, registry path
-cp docs/domain-map.example.json domain_map.json   # your own domains
-python3 pipeline/kb.py list
-python3 pipeline/wiki_audit.py --wiki-root "$TDAI_WIKI_DATA_ROOT" --domain-map domain_map.json --db "$TDAI_KNOWLEDGE_DB"
-python3 pipeline/domain_router.py --dry-run
-python3 pipeline/wiki_gc.py --dry-run
-python3 mcp/server.py             # put a Bearer token in ./token, chmod 600
-pip install -r requirements.txt   # mcp, uvicorn
+```mermaid
+flowchart TD
+    A1["TDAI-Native Models"] -->|"TDAI Core L1 extraction"| L1["pipeline/domain_router.py (filter + normalize)"]
+    A2["External AIs (Antigravity / Codex / Claude)"] -->|"MCP wiki_write()"| GW
+    L1 --> GW["mcp/gateway.py Unified Write Gateway"]
+    GW --> IDX["mcp/semantic_index.py Sidecar (exact title/aliases + FTS5 + optional incremental embeddings)"]
+    IDX -->|"in-domain Merge Hint / cross-domain warning"| XW["mcp/xworker.py Compile Transaction (lock + snapshot + ingest + QA + rollback)"]
+    XW --> TDAI["TDAI Knowledge (5-8 frozen coarse-grained llm_wiki domains)"]
+    TDAI -->|"agent-fixed-asset auto-injection (zero changes)"| A1
+    TDAI -->|"MCP wiki_search(hybrid) / wiki_read / wiki_views"| A2
+    TDAI -->|"pipeline/wiki_views.py grouped index.md"| UI["Human-friendly topic directory"]
 ```
 
-**Dependencies / assumptions**
+### Key Upgrades
+1. **Freeze physical domains + virtual topic views**: Keep 5–8 stable coarse-grained TDAI `llm_wiki` spaces (`TDAI_FREEZE_DOMAINS=1` disables automatic physical wiki proliferation by default). Fine-grained human organization moves into frontmatter `topic` metadata rendered by `pipeline/wiki_views.py` and exposed via MCP `wiki_views` — split or merge categories by editing tags with zero wiki migration or broken wikilinks.
+2. **Single Unified Write Gateway**: Both TDAI-native L1 ingestion (`pipeline/domain_router.py`) and external MCP writes (`mcp/server.py`) share the exact same `mcp/router.py` + `mcp/gateway.py` + `mcp/xchain.py` transactional compile pipeline.
+3. **Sidecar Semantic Recall + Merge Hint Injection**: `mcp/semantic_index.py` (pure Python stdlib SQLite + FTS5 + optional Matryoshka-truncated L2 embeddings cached by content hash; ~2MB RAM per 1,000 pages) recalls existing canonical pages before writing raw files and prepends explicit Merge Hints so small compiler models (such as Hunyuan 4-Flash) update existing pages instead of spawning near-duplicate pages.
+4. **Safe N→1 Domain Merge & Inbox Resolution**: `pipeline/wiki_merge.py` safely merges domains (collision paragraph/alias/source merge, filename disambiguation, optional `--unlock-migrated`, paginated `agent-fixed-asset` binding migration, read-only cold retention of retired wikis); `mcp/inbox_ops.py` + `wiki_inbox_resolve` close the inbox retry/assign/discard loop.
 
-- KS API surface: `/wiki/{create,get,list,ingest,raw/*,page/*,search,update-meta}`, `/v3/meta/*`, `/v3/knowledge/*` (see `kb.py`).
-- `pipeline/*` is stdlib-only; `mcp/*` needs `mcp` (FastMCP) and `uvicorn`.
-- `wiki_audit.py` / `xworker.py` assume `sudo` access to read the docker volume and restart the hub container; paths/container are env-overridable.
-- Real domain lists, page formats and `wiki/schema.md` write rules are deployment content and are not included.
+## Quick Start & Tests
 
-## Explicitly not included
+```bash
+git clone https://github.com/xiaoxi-kobo/tdai-wiki-domain-kit.git && cd tdai-wiki-domain-kit
+cp config.example.env .env
+cp docs/domain-map.example.json domain_map.json
 
-- Real domain entries, pages, raw sources, audit numbers (only `docs/domain-map.example.json`).
-- Hub image patches (`LLM_MAX_TOKENS`, `reasoning_effort`, file-marker parsing, compile-time slug dedupe) — those live in deployment Dockerfile patch scripts, not here.
-- Any token / key / internal host.
+# Run full automated test suite + secret leak scanner (stdlib only, Python 3.9+)
+python3 -m unittest discover -s tests -v
+
+python3 mcp/semantic_index.py rebuild
+python3 pipeline/domain_router.py --dry-run
+python3 pipeline/wiki_merge.py --plan docs/merge-plan.example.json --dry-run
+python3 pipeline/wiki_views.py --all --dry-run
+python3 pipeline/wiki_gc.py --dry-run --semantic
+python3 pipeline/wiki_curator.py
+
+pip install -r requirements.txt
+python3 mcp/server.py
+```
 
 ## License
 
