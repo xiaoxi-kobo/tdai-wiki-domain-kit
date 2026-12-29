@@ -191,12 +191,18 @@ def wiki_search(query: str, domain: str | None = None, top_k: int = 5, mode: str
                 continue
             bm = round(float(r.get("score") or 0), 3)
             sem = sem_by_key.get((slug, path))
-            merged_score = bm
-            match_kind = "bm25"
-            if sem:
-                # 侧车全局分数（0~1）与 BM25 结合，保留可比排序信号
-                merged_score = round(max(float(sem["score"]), min(0.95, bm / 10.0)), 4)
-                match_kind = f"hybrid:{sem['match_kind']}"
+            if use_hybrid:
+                # 将跨库不可比的原始 BM25 分数平滑映射到 [0, 0.88]，与侧车 [0, 1] 语义/精确分统一量纲
+                bm_norm = round(min(0.88, bm / (bm + 4.0)) if bm > 0 else 0.0, 4)
+                if sem:
+                    merged_score = round(min(1.0, max(float(sem["score"]), bm_norm) + 0.05 * min(float(sem["score"]), bm_norm)), 4)
+                    match_kind = f"hybrid:{sem['match_kind']}"
+                else:
+                    merged_score = bm_norm
+                    match_kind = "bm25"
+            else:
+                merged_score = bm
+                match_kind = "bm25"
             by_path[path] = {
                 "path": path,
                 "title": r.get("title"),

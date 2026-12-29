@@ -115,12 +115,22 @@ class McpServerIntegrationTests(unittest.TestCase):
         self.assertEqual(views["total_pages"], 1)
         self.assertEqual(views["domains"][0]["groups"][0]["group"], "gateway")
 
-        # 混合搜索在 KS BM25 返回空时仍能通过别名从侧车命中
-        with mock.patch.object(self.wlib, "k", return_value={"results": []}):
+        # 混合搜索在 KS BM25 返回高原始分（如 12.0）时，精确/别名匹配（0.98）仍应排第一
+        def fake_search(sub, body, auth=False, timeout=60):
+            if body.get("wiki_id") == "wiki-bbbb2222":
+                return {
+                    "results": [
+                        {"path": "wiki/noise.md", "title": "无关高BM25页", "snippet": "边缘词命中", "score": 12.5, "type": "concept"}
+                    ]
+                }
+            return {"results": []}
+
+        with mock.patch.object(self.wlib, "k", side_effect=fake_search):
             res = json.loads(self.server.wiki_search("Edge GW", mode="hybrid"))
-            self.assertEqual(len(res), 1)
+            self.assertEqual(len(res), 2)
             self.assertEqual(res[0]["domain"], "infra")
             self.assertEqual(res[0]["hits"][0]["path"], "wiki/gw.md")
+            self.assertLessEqual(res[1]["hits"][0]["score"], 0.88)
 
         # 写 unsure 进 inbox，再通过 wiki_inbox_resolve 指派落域
         with mock.patch.object(self.wlib, "llm_chat", return_value='{"domain":"unsure","confidence":0.1,"why":"不确定"}'), \

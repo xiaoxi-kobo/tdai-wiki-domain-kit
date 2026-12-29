@@ -138,10 +138,13 @@ def _unpack_vec(blob: bytes | None) -> array.array | None:
     return arr
 
 
-def _dot(a: array.array | list[float], b: array.array | list[float]) -> float:
-    n = min(len(a), len(b))
-    if n == 0:
+def _dot(a: array.array | list[float] | tuple[float, ...], b: array.array | list[float] | tuple[float, ...]) -> float:
+    la, lb = len(a), len(b)
+    if la == 0 or lb == 0:
         return 0.0
+    if la == lb:
+        return float(sum(map(operator.mul, a, b)))
+    n = la if la < lb else lb
     return float(sum(map(operator.mul, a[:n], b[:n])))
 
 
@@ -630,7 +633,13 @@ def find_duplicate_pairs(
     if len(pages) < 2:
         return []
 
-    vecs = [_unpack_vec(p.get("embed_blob")) for p in pages]
+    raw_vecs = [_unpack_vec(p.get("embed_blob")) for p in pages]
+    # 预先转为 tuple 避免内层循环重复切片分配；高维向量预生成 96 维 L2 归一化粗筛前缀加速 O(N^2) 扫描
+    vecs = [tuple(v) if v is not None else None for v in raw_vecs]
+    short_vecs = [
+        tuple(wlib.l2_normalize(list(v[:96]))) if (v is not None and len(v) >= 192) else None
+        for v in vecs
+    ]
     terms = [
         _tokenize_terms(f"{p.get('title') or ''} {' '.join(p.get('aliases') or [])}")
         for p in pages
@@ -639,35 +648,52 @@ def find_duplicate_pairs(
         {p.get("norm_title") or ""} | {wlib.norm_title(a) for a in (p.get("aliases") or []) if a}
         for p in pages
     ]
+    mul = operator.mul
+    coarse_thresh = max(0.0, min_similarity - 0.16)
 
     pairs: list[dict[str, Any]] = []
     n = len(pages)
     for i in range(n):
         pi = pages[i]
+        vi = vecs[i]
+        svi = short_vecs[i]
+        em_i = pi.get("embed_model")
+        norm_i = pi["norm_title"]
+        al_i = alias_sets[i]
+        tm_i = terms[i]
+        dom_i = pi["domain"]
         for j in range(i + 1, n):
             pj = pages[j]
-            cross = pi["domain"] != pj["domain"]
+            cross = dom_i != pj["domain"]
             if cross and not include_cross_domain:
                 continue
 
             reason = ""
             sim = 0.0
-            if pi["norm_title"] and pi["norm_title"] == pj["norm_title"]:
+            if norm_i and norm_i == pj["norm_title"]:
                 reason, sim = "exact_title", 1.0
-            elif (alias_sets[i] & alias_sets[j]) - {""}:
+            elif (al_i & alias_sets[j]) - {""}:
                 reason, sim = "alias_overlap", 0.96
             else:
-                vi, vj = vecs[i], vecs[j]
-                if vi is not None and vj is not None and pi.get("embed_model") == pj.get("embed_model"):
-                    cos = _dot(vi, vj)
-                    if cos >= min_similarity:
-                        reason, sim = "semantic", cos
-                if not reason and terms[i] and terms[j]:
-                    inter = len(terms[i] & terms[j])
-                    union = len(terms[i] | terms[j])
-                    jac = inter / union if union else 0.0
-                    if jac >= min_similarity:
-                        reason, sim = "lexical", jac
+                vj = vecs[j]
+                if vi is not None and vj is not None and em_i == pj.get("embed_model"):
+                    svj = short_vecs[j]
+                    if svi is not None and svj is not None:
+                        if sum(map(mul, svi, svj)) >= coarse_thresh:
+                            cos = sum(map(mul, vi, vj)) if len(vi) == len(vj) else _dot(vi, vj)
+                            if cos >= min_similarity:
+                                reason, sim = "semantic", cos
+                    else:
+                        cos = sum(map(mul, vi, vj)) if len(vi) == len(vj) else _dot(vi, vj)
+                        if cos >= min_similarity:
+                            reason, sim = "semantic", cos
+                if not reason and tm_i and terms[j]:
+                    inter = len(tm_i & terms[j])
+                    if inter:
+                        union = len(tm_i) + len(terms[j]) - inter
+                        jac = inter / union if union else 0.0
+                        if jac >= min_similarity:
+                            reason, sim = "lexical", jac
 
             if reason:
                 pairs.append(
