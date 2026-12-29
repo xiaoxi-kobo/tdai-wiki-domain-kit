@@ -7,6 +7,31 @@ Capability code for running **TDAI Knowledge (llm_wiki)** as a **multi-domain kn
 > This is a **capability** repo: code only — no data, no wiki content, no real domain entries. It ran in a real deployment (mostly Python stdlib; the MCP side needs only `mcp` + `uvicorn`). Internal IDs / hosts / paths were replaced with env vars and placeholders when extracting it.
 > It is not a one-click installer: you need a TDAI Knowledge (KS) service, a `domain_map.json` registry, and an OpenAI-compatible LLM endpoint.
 
+## Who it is for
+
+**Built for TDAI first.** This project talks directly to **TDAI (TencentDB-Agent-Memory)'s Knowledge / llm_wiki service** (KS):
+
+- a `wiki_id` in `domain_map.json` is one TDAI Knowledge wiki — one domain = one isolated wiki;
+- all reads/writes go through TDAI APIs: `/wiki/create|get|ingest|raw/*|page/*|search` (wrapped by `kb.py`), plus `/v3/meta/*` (agent binding) and `/v3/knowledge/*`;
+- `mcp/` wraps TDAI's `raw → ingest → wiki page` loop into an MCP surface shared by multiple AIs;
+- the compile transaction in `mcp/xworker.py` is built around TDAI's `ingest` state machine, `index.db` and the `knowledge.db` row (snapshot / QA / rollback + hub restart to refresh the cached index);
+- `pipeline/domain_router.py` and `domain_autocreate.py` take TDAI L1 atomic memories as input.
+
+**What stock TDAI does not have — exactly what this project adds:** a multi-domain registry, write-side routing (writers never pick a domain), auto create/merge of domains, domain split/migration, in-domain dedupe GC, read-only audit, a shared MCP write surface for many AIs, and a transactional compile pipeline with snapshot / QA / rollback.
+
+**The generic parts port to any wiki / knowledge base.** The methods do not depend on TDAI — the target only needs four interfaces: *domain = isolated unit, raw input, compile-to-pages, enumerable pages*:
+
+| Capability | Files | Coupling to TDAI |
+|---|---|---|
+| Write routing (same-title → BM25 → LLM → inbox) | `mcp/router.py` | replace the search call in `wlib.k()` and the page fields |
+| Batch routing / candidate pool | `pipeline/domain_router.py` | swap in any note/memory source |
+| Auto create/merge with hard guards | `pipeline/domain_autocreate.py` | replace create-wiki with the target's create API |
+| Domain split (copy → read-back verify → delete source, re-entrant) | `pipeline/wiki_split.py` | page API must allow write / read-back / delete |
+| In-domain dedupe GC / full audit | `pipeline/wiki_gc.py`, `wiki_audit.py` | page list + frontmatter conventions |
+| Compile transaction (lock → snapshot → compile → QA → hard-fail rollback) | `mcp/xworker.py`, `xcompile.py` | replace the snapshot objects and the "trigger compile" API |
+
+In short: **TDAI users can drop this in to add multi-domain governance; non-TDAI users can take the patterns and wire them to their own wiki.**
+
 ## Capability map (file → what it does)
 
 | File | Capability | Input → Output |

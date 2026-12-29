@@ -7,6 +7,31 @@
 > 这是**能力**仓库：只有代码，没有数据、没有 wiki 内容、没有域名清单里的真实条目。全部在真实部署里跑过（Python 标准库为主，MCP 侧仅依赖 `mcp` + `uvicorn`），从部署里抽出来时把内部 ID / 主机 / 路径换成了环境变量与占位符。
 > 不是一键安装包：需要你自己有一个 TDAI Knowledge（KS）服务、一个域注册表 `domain_map.json` 和一个 OpenAI 兼容的 LLM 端点。
 
+## 这是给谁用的
+
+**默认是为 TDAI 写的。** 本项目直接对接 **TDAI（TencentDB-Agent-Memory）的 Knowledge / llm_wiki 服务**（下称 KS）：
+
+- `domain_map.json` 里的 `wiki_id` 就是 TDAI Knowledge 的一个 wiki，一个域 = 一个独立 wiki；
+- 所有读写都走 TDAI 的 API：`kb.py` 封装的 `/wiki/create|get|ingest|raw/*|page/*|search`，以及 `/v3/meta/*`（agent 绑定）、`/v3/knowledge/*`；
+- `mcp/` 把 TDAI 的 `raw → ingest → wiki 页面` 流程包成多 AI 可用的 MCP 读写面；
+- `mcp/xworker.py` 的编译事务围绕 TDAI 的 `ingest` 状态机、`index.db`、`knowledge.db` 行来设计（快照/QA/回滚 + 重启 hub 刷索引缓存）；
+- `pipeline/domain_router.py`、`domain_autocreate.py` 从 TDAI 的 L1 原子记忆取原料。
+
+**TDAI 原版没有的部分，正是这个项目加在它上面的：** 多域注册表、域路由（写入方不判域）、自动建域/并入、拆域迁移、域内去重 GC、只读体检、多 AI 共用的 MCP 写入口、带快照/QA/回滚的编译事务。
+
+**通用部分可以搬到任何 wiki / 知识库。** 方法本身与 TDAI 无关，只要对方 wiki 能提供「域 = 隔离单元、raw 输入、编译产页、页面可枚举」这四个接口：
+
+| 能力 | 文件 | 与 TDAI 的耦合 |
+|---|---|---|
+| 判域路由（同题 → BM25 → LLM → inbox） | `mcp/router.py` | 只需替换 `wlib.k()` 的检索调用与页面字段 |
+| 批量判域 / 候选池 | `pipeline/domain_router.py` | 输入换成任意笔记/记忆源即可 |
+| 自动建域 / 并入裁决与硬护栏 | `pipeline/domain_autocreate.py` | 建库动作换成对方 wiki 的 create |
+| 拆域流程（复制 → 回读校验 → 删源，可重入） | `pipeline/wiki_split.py` | 页面 API 需可写可删可读回 |
+| 域内去重 GC / 全库体检 | `pipeline/wiki_gc.py`、`wiki_audit.py` | 页面列表 + frontmatter 约定 |
+| 编译事务（锁 → 快照 → 编译 → QA → 硬失败回滚） | `mcp/xworker.py`、`xcompile.py` | 需替换快照对象与「触发编译」API |
+
+也就是说：**买 TDAI 的人可以直接拿它补多域治理；不用 TDAI 的人可以只拿这几个模式，接到自己的 wiki 上。**
+
 ## 能力清单（文件 → 能力）
 
 | 文件 | 能力 | 输入 → 输出 |

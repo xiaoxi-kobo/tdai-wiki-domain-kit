@@ -173,7 +173,7 @@ def push(domain_cfg: dict, wiki_id: str, items: list[dict], slug: str, texts: di
                  "content": texts.get(str(it.get("id"))) or it.get("text") or "",
                  "created_at": it.get("created_at")} for it in chunk]
         files.append({"filename": f"auto-{slug}-{stamp}-{n + 1}.md",
-                      "content": R.build_md(domain_cfg, body, "hermes:hermes-main"),
+                      "content": R.build_md(domain_cfg, body, os.environ.get("ROUTER_SESSION", "agent:main")),
                       "encoding": "utf8"})
     for i in range(0, len(files), 10):  # 单次最多 10 个文件
         kb.call("/wiki/raw/write", {"team_id": TEAM, "wiki_id": wiki_id, "files": files[i:i + 10]}, auth=True)

@@ -5,7 +5,7 @@
 2) 某域页数逼近 max_pages 时自动抬高 max_pages（AI 写文档带来的增长不该触发「该切了」告警）。
 
 - 成功/无事发生：完全静默（no_agent 空 stdout 不投递），写日志到 compile_pending.log
-- 出错（knowledge 服务异常/拉起失败）：stdout 输出 + exit 2（Hermes cron 会告警）
+- 出错（knowledge 服务异常/拉起失败）：stdout 输出 + exit 2（由 cron 包装器告警）
 """
 from __future__ import annotations
 

@@ -197,12 +197,12 @@ def resolve_user_key() -> str:
     key = os.environ.get("TDAI_USER_KEY", "").strip()
     if key:
         return key
-    cfg = Path(os.environ.get("HERMES_CONFIG") or os.path.expanduser("~/.hermes/config.yaml"))
+    cfg = Path(os.environ.get("TDAI_AGENT_CONFIG") or os.path.expanduser("~/.config/tdai-agent/config.yaml"))
     if cfg.is_file():
         m = re.search(r"api_key:\s*(sk-mem-\S+)", cfg.read_text())
         if m:
             return m.group(1)
-    raise SystemExit("找不到 user key（$TDAI_USER_KEY 或 hermes config 的 sk-mem-*）")
+    raise SystemExit("找不到 user key（$TDAI_USER_KEY 或 $TDAI_AGENT_CONFIG 里的 sk-mem-*）")
 
 
 def meta_call(path: str, body: dict[str, Any], timeout: int = 30) -> dict[str, Any]:

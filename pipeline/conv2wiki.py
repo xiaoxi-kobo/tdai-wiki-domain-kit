@@ -35,13 +35,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import kb  # noqa: E402
 
 CORE_URL = os.environ.get("CORE_URL", "http://127.0.0.1:8420")
-STATE_PATH = Path(os.environ.get("CONV2WIKI_STATE", "~/.config/tdai-wiki-pipeline/state.json")).expanduser()
+STATE_PATH = Path(os.environ.get("CONV2WIKI_STATE", "~/.config/tdai-wiki/state.json")).expanduser()
 
 # 基础设施关键词：命中即视为「与他相关的基础设施事实」→ 团队 wiki
 INFRA_KEYWORDS = (
     "服务器", "容器", "端口", "部署", "运维", "备份", "恢复", "证书", "域名", "反代", "代理",
     "磁盘", "内存", "内核", "重启", "日志", "定时", "cron", "systemd", "ssh", "dns",
-    "docker", "nginx", "systemctl", "proxy", "tdai", "hermes", "dsh", "openclaw",
+    "docker", "nginx", "systemctl", "proxy", "gateway", "agent", "llm", "plugin",
     "api key", "api_key", "鉴权", "数据库", "sqlite", "向量库", "插件", "仓库", "git",
     "webhook", "gateway", "端口映射", "frp", "tls", "https",
 )
@@ -213,7 +213,7 @@ def classify_all(items: list[dict], mode: str = "llm") -> dict[str, str]:
 
 def agent_label(agent_id: str) -> str:
     """agent_id → 可读名字。主 agent 用 DEFAULT_AGENT_LABEL；其他 AI 的名字由用户在 config 里补。"""
-    cfg = Path(os.environ.get("CONV2WIKI_AGENTS", "~/.config/tdai-wiki-pipeline/agents.json")).expanduser()
+    cfg = Path(os.environ.get("CONV2WIKI_AGENTS", "~/.config/tdai-wiki/agents.json")).expanduser()
     if cfg.is_file():
         try:
             m = json.loads(cfg.read_text())
@@ -368,7 +368,7 @@ def main() -> None:
     ap.add_argument("--agent", default=os.environ.get("MY_AGENT_ID", ""))
     ap.add_argument("--user", default=os.environ.get("TDAI_USER_ID", ""))
     ap.add_argument("--team", default=os.environ.get("TEAM_ID") or os.environ.get("TDAI_TEAM_ID") or "")
-    ap.add_argument("--session", default=os.environ.get("SESSION_LABEL", "hermes:hermes-main"))
+    ap.add_argument("--session", default=os.environ.get("SESSION_LABEL", "agent:main"))
     ap.add_argument("--personal-wiki", default=os.environ.get("PERSONAL_WIKI_ID", ""))
     ap.add_argument("--team-wiki", default=os.environ.get("TEAM_WIKI_ID", ""))
     a = ap.parse_args()
