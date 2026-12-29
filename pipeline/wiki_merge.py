@@ -243,20 +243,20 @@ def plan_single_merge(
 def reconcile_agent_bindings(
     agents: list[str],
     *,
-    ensure_bound: list[str],
+    ensure_bound_by_agent: dict[str, set[str]],
     retire_wids: set[str],
     user_id: str,
 ) -> dict[str, dict[str, Any]]:
-    """安全更新所有 agent 的 llm_wiki 绑定：
+    """安全更新所有 agent 的 llm_wiki 绑定（按每个 agent 独立授权集合处理，避免私密/业务域串权）：
     1) 全量翻页读取当前绑定（防 20 条截断）
-    2) 先确保目标大域全部在绑定列表中并校验
+    2) 先确保该 agent 对应的目标大域全部在绑定列表中并校验
     3) 仅在目标绑定确认生效后，再移除退役旧库 wiki_id
     """
     report: dict[str, dict[str, Any]] = {}
     for ag in agents:
+        ensure_bound = sorted(ensure_bound_by_agent.get(ag) or set())
         cur = kb._list_bindings(ag)
         before_ids = [i.get("asset_id") for i in cur if i.get("asset_id")]
-        # 第一步：保证 ensure_bound 全部加入
         by_id = {
             i["asset_id"]: {
                 "asset_id": i["asset_id"],
@@ -278,7 +278,7 @@ def reconcile_agent_bindings(
             if missing:
                 raise RuntimeError(f"agent {ag} 绑定目标域未生效，中止解绑旧域：{missing}")
 
-        # 第二步：仅剔除 retire_wids（但绝不剔除 ensure_bound 里的任何目标）
+        # 仅剔除 retire_wids（绝不剔除当前 agent 仍需保留的 ensure_bound 目标）
         safe_retire = set(retire_wids) - set(ensure_bound)
         removed = [w for w in list(by_id.keys()) if w in safe_retire]
         if removed:
@@ -356,6 +356,24 @@ def unlock_migrated_pages(wid: str, refs: list[str]) -> int:
     return int((res.stdout or "0").strip() or 0)
 
 
+def restart_hub_and_wait(sample_wids: list[str], timeout: int = 120) -> bool:
+    """重启 tdai-memory-hub 刷新磁盘索引与读连接缓存（不动 memory-core / proxy）。"""
+    subprocess.run(["sudo", "-n", "docker", "restart", CONTAINER], check=True, timeout=180)
+    deadline = time.time() + timeout
+    probe = sample_wids[0] if sample_wids else ""
+    while time.time() < deadline:
+        try:
+            if probe:
+                d = kb.call("/wiki/get", {"wiki_id": probe}, auth=False, timeout=10)
+                if d.get("wiki_id"):
+                    return True
+            else:
+                return True
+        except Exception:
+            time.sleep(2)
+    return False
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Safe N->1 TDAI domain merge tool")
     ap.add_argument("--plan", required=True, help="merge plan JSON path")
@@ -363,6 +381,7 @@ def main() -> int:
     ap.add_argument("--apply", action="store_true", help="真正执行合域")
     ap.add_argument("--unlock-migrated", action="store_true", help="移除迁移页上的 locked: true 标记")
     ap.add_argument("--copy-raw-archive", action="store_true", help="将旧库 raw/sources 归档拷贝进目标库 raw/migrated-*")
+    ap.add_argument("--restart-hub", action="store_true", help="合域写盘后重启 hub 刷新索引与 page_count")
     ap.add_argument("--domain-map", default=MAP_PATH)
     a = ap.parse_args()
 
@@ -407,8 +426,10 @@ def main() -> int:
             topic_map=spec.get("topic_map") or {},
         )
         computed.append((spec, res))
+        out_slug = (spec.get("new_slug") or tgt).strip()
+        slug_label = f"{tgt} -> {out_slug}" if out_slug != tgt else tgt
         print(
-            f"[MERGE PLAN] {tgt} <= {spec.get('sources')}: "
+            f"[MERGE PLAN] {slug_label} <= {spec.get('sources')}: "
             f"final_pages={res['final_count']} writes={res['stats']['total_writes']} "
             f"collisions_merged={res['stats']['collisions_merged']} "
             f"disambiguated={res['stats']['disambiguated']}"
@@ -435,12 +456,15 @@ def main() -> int:
 
     # 2) 逐组执行写页 → 回读校验 → 可选 raw 归档/去锁 → 更新元信息与分组 index.md
     new_map = json.loads(json.dumps(old_map))
-    ensure_bound_wids: list[str] = []
+    ensure_bound_by_agent: dict[str, set[str]] = {ag: set() for ag in agents}
     retire_wids: set[str] = set()
+    touched_wids: list[str] = []
 
     for spec, res in computed:
         tgt = spec["target"]
+        out_slug = (spec.get("new_slug") or tgt).strip()
         t_wid = old_map[tgt]["wiki_id"]
+        touched_wids.append(t_wid)
         writes = res["writes"]
         if writes:
             write_pages(t_wid, writes)
@@ -448,19 +472,19 @@ def main() -> int:
             missing = [r for r, _ in writes if r not in back]
             if missing:
                 raise SystemExit(f"合域回读校验失败 {tgt}: 缺 {missing[:5]}（已中止，未改动绑定与 domain_map）")
-            print(f"  ✓ {tgt}: 写入并回读校验通过 {len(writes)} 页")
+            print(f"  ✓ {out_slug}: 写入并回读校验通过 {len(writes)} 页")
 
         if a.unlock_migrated and writes:
             n_u = unlock_migrated_pages(t_wid, [r for r, _ in writes])
-            print(f"  ✓ {tgt}: 解除 locked 标记 {n_u} 页")
+            print(f"  ✓ {out_slug}: 解除 locked 标记 {n_u} 页")
 
         if a.copy_raw_archive:
             for s in spec.get("sources") or []:
                 if s != tgt:
                     copy_raw_archive(old_map[s]["wiki_id"], t_wid, s)
 
-        # 合并元信息与 aliases / bind
-        merged_name = (spec.get("target_name") or old_map[tgt].get("name") or tgt).strip()
+        # 合并元信息与 aliases / bind（支持显式 target_bind 或自动取参与域并集）
+        merged_name = (spec.get("target_name") or old_map[tgt].get("name") or out_slug).strip()
         merged_summary = (spec.get("target_summary") or old_map[tgt].get("summary") or "").strip()
         merged_aliases = list(spec.get("target_aliases") or [])
         if not merged_aliases:
@@ -470,17 +494,24 @@ def main() -> int:
                     if al not in seen_a:
                         merged_aliases.append(al)
                         seen_a.add(al)
-        merged_binds = sorted(
-            {
-                ag
-                for slug in [tgt] + list(spec.get("sources") or [])
-                for ag in (old_map.get(slug, {}).get("bind") or [])
-            }
+        if spec.get("target_bind") is not None:
+            merged_binds = sorted(str(ag) for ag in spec["target_bind"] if str(ag).strip())
+        else:
+            merged_binds = sorted(
+                {
+                    ag
+                    for slug in [tgt] + list(spec.get("sources") or [])
+                    for ag in (old_map.get(slug, {}).get("bind") or [])
+                }
+            )
+        new_cap = int(
+            spec.get("target_max_pages")
+            or max(int(old_map[tgt].get("max_pages") or 60), res["final_count"] + 60)
         )
-        new_cap = int(spec.get("target_max_pages") or max(int(old_map[tgt].get("max_pages") or 60), res["final_count"] + 40))
 
         update_target_meta(t_wid, merged_name, merged_summary)
-        new_map[tgt].update(
+        entry = dict(old_map[tgt])
+        entry.update(
             name=merged_name,
             summary=merged_summary,
             aliases=merged_aliases,
@@ -489,8 +520,14 @@ def main() -> int:
             topics=sorted(set((spec.get("topic_map") or {}).values())),
         )
         if spec.get("topic_labels"):
-            new_map[tgt]["topic_labels"] = spec["topic_labels"]
-        ensure_bound_wids.append(t_wid)
+            entry["topic_labels"] = spec["topic_labels"]
+
+        if out_slug != tgt:
+            new_map.pop(tgt, None)
+        new_map[out_slug] = entry
+
+        for ag in merged_binds:
+            ensure_bound_by_agent.setdefault(ag, set()).add(t_wid)
 
         if spec.get("retire_sources", True):
             for s in spec.get("sources") or []:
@@ -508,15 +545,15 @@ def main() -> int:
                     topic_labels=spec.get("topic_labels"),
                 ),
             )
-            print(f"  ✓ {tgt}: 已更新按 topic 分组的 index.md")
+            print(f"  ✓ {out_slug}: 已更新按 topic 分组的 index.md")
         except Exception as e:
-            print(f"  [warn] {tgt} 更新 index.md 失败（可稍后用 wiki_views.py 补跑）：{e}", file=sys.stderr)
+            print(f"  [warn] {out_slug} 更新 index.md 失败（可稍后用 wiki_views.py 补跑）：{e}", file=sys.stderr)
 
-    # 3) 安全更新所有 Agent 绑定（先确保目标已绑，再摘除退役源库）
-    if agents and (ensure_bound_wids or retire_wids):
+    # 3) 安全更新所有 Agent 绑定（按每个 agent 各自授权集合先绑目标，再摘除退役源库）
+    if agents and (any(ensure_bound_by_agent.values()) or retire_wids):
         bind_rep = reconcile_agent_bindings(
             agents,
-            ensure_bound=ensure_bound_wids,
+            ensure_bound_by_agent=ensure_bound_by_agent,
             retire_wids=retire_wids,
             user_id=_user(),
         )
@@ -527,6 +564,11 @@ def main() -> int:
     tmp.write_text(json.dumps(new_map, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, a.domain_map)
     print(f"domain_map 已更新：{len(old_map)} 域 → {len(new_map)} 域（备份在 {bkp_dir}）")
+
+    # 4.5) 可选重启 hub 刷新磁盘改动（去 locked + 分组 index.md + page_count）
+    if a.restart_hub:
+        ok_hub = restart_hub_and_wait(touched_wids)
+        print(f"hub 重启同步完成：ok={ok_hub}")
 
     # 5) 尝试刷新侧车语义索引
     try:

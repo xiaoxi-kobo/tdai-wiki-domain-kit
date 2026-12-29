@@ -3,6 +3,7 @@
   "merges": [
     {
       "target": "example-domain-a",
+      "new_slug": "abstract-domain-a",
       "sources": ["example-domain-b"],
       "target_name": "合并后的大域 A",
       "target_summary": "整合原 A/B 两个细分子域的全部稳定资产与结论（≤250字，供 TDAI 原生注入器准确选库）。",

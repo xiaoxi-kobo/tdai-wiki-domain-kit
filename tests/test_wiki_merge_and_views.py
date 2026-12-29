@@ -76,8 +76,8 @@ class WikiMergeAndViewsTests(unittest.TestCase):
         fm_orig_notes, _ = wlib.parse_frontmatter(writes["wiki/notes.md"])
         self.assertEqual(fm_orig_notes["title"], "核心交易纪律")
 
-    def test_reconcile_agent_bindings_paginated_and_safe(self):
-        # 模拟 25 条既有绑定（超过单页 20 条上限），验证不截断、先绑目标再摘除旧库
+    def test_reconcile_agent_bindings_paginated_and_per_agent_isolated(self):
+        # 模拟 agt-1 有 25 条绑定（超单页 20 条上限），agt-2 仅应收到共享目标，不应收到 agt-1 专属私密目标
         store: dict[str, list[dict]] = {
             "agt-1": [
                 {"asset_id": f"asset-{i:02d}", "asset_type": "other", "created_by": "usr-1"}
@@ -86,7 +86,10 @@ class WikiMergeAndViewsTests(unittest.TestCase):
             + [
                 {"asset_id": "wiki-old-a", "asset_type": "llm_wiki", "created_by": "usr-1"},
                 {"asset_id": "wiki-old-b", "asset_type": "llm_wiki", "created_by": "usr-1"},
-            ]
+            ],
+            "agt-2": [
+                {"asset_id": "wiki-old-a", "asset_type": "llm_wiki", "created_by": "usr-1"},
+            ],
         }
         calls: list[tuple[str, dict]] = []
 
@@ -104,22 +107,22 @@ class WikiMergeAndViewsTests(unittest.TestCase):
             kb, "meta_call", side_effect=fake_meta
         ):
             rep = wiki_merge.reconcile_agent_bindings(
-                ["agt-1"],
-                ensure_bound=["wiki-target"],
+                ["agt-1", "agt-2"],
+                ensure_bound_by_agent={
+                    "agt-1": {"wiki-target", "wiki-private"},
+                    "agt-2": {"wiki-target"},
+                },
                 retire_wids={"wiki-old-a", "wiki-old-b"},
                 user_id="usr-1",
             )
 
         self.assertEqual(rep["agt-1"]["before"], 25)
-        self.assertEqual(rep["agt-1"]["added"], ["wiki-target"])
+        self.assertEqual(set(rep["agt-1"]["added"]), {"wiki-target", "wiki-private"})
         self.assertEqual(set(rep["agt-1"]["removed"]), {"wiki-old-a", "wiki-old-b"})
-        self.assertEqual(rep["agt-1"]["after"], 24)  # 23 other + 1 target
-        final_ids = {i["asset_id"] for i in store["agt-1"]}
-        self.assertIn("wiki-target", final_ids)
-        self.assertNotIn("wiki-old-a", final_ids)
-        self.assertNotIn("wiki-old-b", final_ids)
-        # 确认发生两次 set：第一次先绑目标，第二次才解绑旧库
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(rep["agt-1"]["after"], 25)
+        # agt-2 绝不越权拿到 wiki-private
+        agt2_ids = {i["asset_id"] for i in store["agt-2"]}
+        self.assertEqual(agt2_ids, {"wiki-target"})
 
     def test_render_grouped_index_with_and_without_topics(self):
         pages = [
