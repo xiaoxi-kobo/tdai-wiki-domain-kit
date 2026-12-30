@@ -143,6 +143,8 @@ def main() -> int:
     stats = {"libs": 0, "pages": 0, "groups": 0, "merged": 0, "deleted": 0, "suspects": 0}
 
     for slug, cfg in dos.items():
+        if slug == "personal":
+            continue  # personal 禁区：批量治理（同名合并/归档/主题化）一律不触碰个人库
         wid = cfg.get("wiki_id")
         if not wid:
             continue

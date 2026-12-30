@@ -558,10 +558,16 @@ def run(slug: str, job_id: str, trigger: str, force: bool = False) -> int:
             topic_index.refresh_domain(slug)
         except Exception as e:  # noqa: BLE001
             wlib.log(f"[{job_id}] topic_index/semantic_index refresh failed: {e}")
-        if wlib.env_bool("TDAI_AUTO_RENDER_VIEWS", default=False):
+        if wlib.env_bool("TDAI_AUTO_RENDER_VIEWS", default=False) and slug != "personal":
             try:
-                pipe_dir = Path(__file__).resolve().parent.parent / "pipeline"
-                if pipe_dir.is_dir() and str(pipe_dir) not in sys.path:
+                # 部署布局里 pipeline 与 mcp 不同级：pipeline/ 在仓库内，tdai-wiki-pipeline/ 在部署目录
+                cands = [
+                    Path(os.environ["TDAI_PIPE_DIR"]) if os.environ.get("TDAI_PIPE_DIR") else None,
+                    Path(__file__).resolve().parent.parent / "pipeline",
+                    Path(__file__).resolve().parent.parent / "tdai-wiki-pipeline",
+                ]
+                pipe_dir = next((p for p in cands if p and p.is_dir()), None)
+                if pipe_dir and str(pipe_dir) not in sys.path:
                     sys.path.insert(0, str(pipe_dir))
                 import wiki_views  # noqa: E402
 
