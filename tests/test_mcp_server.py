@@ -111,6 +111,7 @@ class McpServerIntegrationTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_tools_views_hybrid_search_and_inbox_resolve(self):
+        self.assertTrue(self.server.mcp.settings.stateless_http)
         views = json.loads(self.server.wiki_views())
         self.assertEqual(views["total_pages"], 1)
         self.assertEqual(views["domains"][0]["groups"][0]["group"], "gateway")

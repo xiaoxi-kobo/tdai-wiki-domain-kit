@@ -43,6 +43,7 @@ ALLOWED_HOSTS = [
     if h.strip()
 ]
 SERVER_LABEL = os.environ.get("MCP_SERVER_LABEL", "团队文档库")
+STATELESS_HTTP = wlib.env_bool("TDAI_MCP_STATELESS_HTTP", default=True)
 
 _STATE_LOCK = threading.Lock()
 
@@ -134,6 +135,7 @@ mcp = FastMCP(
     host="127.0.0.1",
     port=PORT,
     streamable_http_path="/mcp",
+    stateless_http=STATELESS_HTTP,
     transport_security=TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
         allowed_hosts=ALLOWED_HOSTS,
