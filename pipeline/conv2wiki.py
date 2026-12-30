@@ -4,15 +4,16 @@
 新模型（7 个冻结域，TDAI_FREEZE_DOMAINS=1）：
 
 1. **personal 域**（个人知识库）— 只有本人能推进的东西：个人任务、计划、偏好、画像、待办，
-   以及「双栖」条目的个人侧原文 + 背景。
+   以及「双栖」条目的个人侧原文 + 背景。**写法保持原样**：raw/write `personal-<day>-<HHMM>.md` + 裸 ingest，
+   不走统一网关 / 事务编译（个人库的数据形态与页面结构不变）。
 2. **6 个共享域**（tech-stack / governance / projects / research / wealth / knowledge）—
    「是什么」类可复用事实：资产/服务/仓库/端点/配置/纪律/稳定结论，必须带来源。
    逐条经 mcp/router.py 的路由（精确标题/别名 → 语义 → BM25 → LLM）在共享域里选一域。
 3. **同一条信息可以两边都写**：个人侧进 personal 域（保留人称与背景），
    共享侧经 router 选域（只留事实）。
 
-写入统一走 mcp/gateway.py（Merge Hint + 幂等 + 审计），写后触发 xchain 事务编译；
-不再直连 /wiki/raw/write / 裸 /wiki/ingest，也不再需要 --personal-wiki / --team-wiki。
+共享域写入统一走 mcp/gateway.py（Merge Hint + 幂等 + 审计），写后触发 xchain 事务编译；
+personal 域仍用原来的 raw/write + 裸 ingest。不再需要 --personal-wiki / --team-wiki。
 
 用法：
 
@@ -524,23 +525,20 @@ def main() -> None:
     stamp = datetime.now().strftime("%Y%m%d-%H%M")
     pushed = 0
 
+    # 个人侧：坚持原方式——直写 personal 域 raw 源 + 裸 ingest（不进统一网关 / 事务编译）
     if p_items:
         md = build_personal_md(p_items, day)
-        ids = ",".join(str(x.get("id")) for x in p_items)
-        gateway.write_document(
-            title=f"个人知识与计划 {day}",
-            content=md,
-            author=label,
-            summary=f"personal 域：{len(p_items)} 条个人/双栖 L1 记忆（{day}）",
-            domain=PERSONAL_DOMAIN,
-            filename=f"personal-{stamp}.md",
-            source_kind="l1",
-            idempotency_key="l1-personal-" + hashlib.md5(ids.encode()).hexdigest()[:30],
-            use_llm=False,
-            use_ks_search=False,
-        )
+        p_wid = domains[PERSONAL_DOMAIN]["wiki_id"]
+        p_name = f"personal-{day}-{datetime.now(timezone.utc).strftime('%H%M')}.md"
+        kb.call("/wiki/raw/write", {"team_id": a.team, "wiki_id": p_wid,
+                                    "files": [{"filename": p_name, "content": md, "encoding": "utf8"}]}, auth=True)
+        log(f"已推 personal 源 {p_name}")
+        try:
+            kb.call("/wiki/ingest", {"wiki_id": p_wid, "team_id": a.team, "on_busy": "replace"}, auth=True)
+            log("已触发 personal ingest")
+        except SystemExit as e:
+            log(f"personal ingest 跳过：{e}")
         pushed += 1
-        log(f"已推 {PERSONAL_DOMAIN} 域 ← {len(p_items)} 条")
 
     for slug, its in by_domain.items():
         cfg = domains[slug]
