@@ -49,6 +49,7 @@ TEAM = os.environ.get("ROUTER_TEAM") or os.environ.get("TDAI_TEAM_ID") or ""
 AGENT_LABEL = os.environ.get("DEFAULT_AGENT_LABEL") or AGENT or "assistant"
 BATCH = 10
 CHUNK = 4
+PERSONAL_DOMAIN = "personal"
 
 FILTER_SYSTEM = """你是知识库 L1 事实过滤器。给你若干条原子记忆，判断每条是否属于值得沉淀进 Wiki 的「是什么」类事实。
 
@@ -196,6 +197,7 @@ def route_l1_items(
     _sync_wlib_env()
     routed: dict[str, list[dict[str, Any]]] = defaultdict(list)
     unsure_items: list[dict[str, Any]] = []
+    personal_items: list[dict[str, Any]] = []
     skipped = 0
 
     for i in range(0, len(items), BATCH):
@@ -221,12 +223,17 @@ def route_l1_items(
                 trace=tr,
             )
             enriched = dict(it, _title=title, _summary=summary, _route=r, _trace=tr)
-            if r.get("domain"):
+            if r.get("domain") == PERSONAL_DOMAIN:
+                # personal 域由 conv2wiki 个人侧原路径（raw/write + ingest）维护，团队网关不写；
+                # 不从候选里删 personal——否则 LLM 会被迫把它塞进某个共享域。
+                personal_items.append(enriched)
+            elif r.get("domain"):
                 routed[r["domain"]].append(enriched)
             else:
                 unsure_items.append(enriched)
 
-    return {"routed": dict(routed), "unsure_items": unsure_items, "skipped": skipped}
+    return {"routed": dict(routed), "unsure_items": unsure_items, "personal_items": personal_items,
+            "skipped": skipped}
 
 
 def main() -> int:
@@ -256,12 +263,17 @@ def main() -> int:
     res = route_l1_items(items, use_llm=not a.no_llm, use_embeddings=not a.no_embed)
     routed = res["routed"]
     unsure_items = res["unsure_items"]
+    personal_items = res.get("personal_items") or []
     skipped = res["skipped"]
     C.log(
         "统一路由结果："
         + ("、".join(f"{k}={len(v)}" for k, v in sorted(routed.items())) or "无")
-        + f"；skip={skipped} unsure={len(unsure_items)}"
+        + f"；skip={skipped} unsure={len(unsure_items)} personal跳过={len(personal_items)}"
     )
+    if personal_items:
+        C.log("  ↓ 以下判到 personal 域，团队网关不写（留给 conv2wiki 个人侧原路径）：")
+        for it in personal_items[:10]:
+            C.log(f"    - [{it.get('id')}] {it.get('_title')}")
 
     session = os.environ.get("ROUTER_SESSION", "agent:main")
     if a.dry_run or not a.apply:

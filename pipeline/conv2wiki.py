@@ -20,6 +20,7 @@ personal 域仍用原来的 raw/write + 裸 ingest。不再需要 --personal-wik
   ./conv2wiki.py --dry-run                 # 只分拣 + 打印目标域，不写任何东西
   ./conv2wiki.py --apply                   # 经统一网关写 raw + 触发事务编译
   ./conv2wiki.py --apply --no-llm          # 判域不调模型（关键词/别名兜底）
+  ./conv2wiki.py --apply --personal-only   # 只跑个人侧（每日 cron 用这个；团队侧归 domain_router）
 
 依赖同目录 kb.py 的 fetch_l1，以及 mcp/ 下的网关与路由（TDAI_MCP_DIR）。
 """
@@ -438,6 +439,8 @@ def main() -> None:
     ap.add_argument("--apply", action="store_true", help="经统一网关写 wiki 并触发事务编译")
     ap.add_argument("--dry-run", action="store_true", help="只打印分拣结果与目标域，不写任何东西")
     ap.add_argument("--no-llm", action="store_true", help="判域不调模型（关键词/别名兜底）")
+    ap.add_argument("--personal-only", action="store_true",
+                    help="只跑个人侧（原路径写 personal 域）；团队侧交给 domain_router")
     ap.add_argument("--classifier", default=os.environ.get("CONV2WIKI_CLASSIFIER", "llm"),
                     choices=["llm", "keyword"], help="分拣方式：llm（默认，模型判断）/ keyword（旧规则兜底）")
     ap.add_argument("--limit", type=int, default=300)
@@ -483,7 +486,7 @@ def main() -> None:
 
     day = (fresh[-1].get("created_at") or "")[:10] or datetime.now(timezone.utc).strftime("%Y-%m-%d")
     p_items = personal + dual
-    t_items = team + dual
+    t_items = [] if a.personal_only else (team + dual)
 
     # 新模型：个人侧 → personal 域；团队侧 → 统一判域器在 6 个共享域里选（排除 personal）
     import gateway  # noqa: E402
@@ -573,7 +576,7 @@ def main() -> None:
             )
         log(f"判不准 {len(unsure)} 条 → inbox")
 
-    if pushed:
+    if pushed and not a.personal_only:
         ok = _trigger_compile()
         log(f"写入 {pushed} 个源文件，已触发事务编译 xchain（ok={ok}）")
 
