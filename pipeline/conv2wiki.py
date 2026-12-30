@@ -1,38 +1,56 @@
 #!/usr/bin/env python3
-"""conv2wiki.py — 把 L1 原子记忆（TDAI 从对话里抽出来的知识点）分拣成两座 wiki。
+"""conv2wiki.py — 把 L1 原子记忆分拣进 7 大域 wiki（2026-12-30 收口后的新模型）。
 
-分拣规则：
+新模型（7 个冻结域，TDAI_FREEZE_DOMAINS=1）：
 
-1. **个人 wiki** — 只有他本人能推进的东西：个人任务、个人计划、偏好、画像、待办。
-2. **团队 wiki** — 与他相关但属于「基础设施事实」的东西：服务器配置、跑着哪些服务、
-   端口/域名/容器/证书/cron/备份……。**必须带来源**（哪个 AI、哪个会话、什么时候）。
-3. **同一条信息可以两边都有，但内容不同、细节不同**：
-   - 个人版 = 原文 + 背景（保留人称、动机、计划细节）
-   - 团队版 = 去人称、只留可复用的配置/命令/结论 + 来源块
+1. **personal 域**（个人知识库）— 只有本人能推进的东西：个人任务、计划、偏好、画像、待办，
+   以及「双栖」条目的个人侧原文 + 背景。
+2. **6 个共享域**（tech-stack / governance / projects / research / wealth / knowledge）—
+   「是什么」类可复用事实：资产/服务/仓库/端点/配置/纪律/稳定结论，必须带来源。
+   逐条经 mcp/router.py 的路由（精确标题/别名 → 语义 → BM25 → LLM）在共享域里选一域。
+3. **同一条信息可以两边都写**：个人侧进 personal 域（保留人称与背景），
+   共享侧经 router 选域（只留事实）。
+
+写入统一走 mcp/gateway.py（Merge Hint + 幂等 + 审计），写后触发 xchain 事务编译；
+不再直连 /wiki/raw/write / 裸 /wiki/ingest，也不再需要 --personal-wiki / --team-wiki。
 
 用法：
 
-  ./conv2wiki.py --dry-run                 # 只分拣 + 打印，不写任何东西
-  ./conv2wiki.py --apply                   # 推源文件 + 触发 ingest
-  ./conv2wiki.py --apply --no-llm          # 团队版用规则改写，不调模型
+  ./conv2wiki.py --dry-run                 # 只分拣 + 打印目标域，不写任何东西
+  ./conv2wiki.py --apply                   # 经统一网关写 raw + 触发事务编译
+  ./conv2wiki.py --apply --no-llm          # 判域不调模型（关键词/别名兜底）
 
-依赖 kb.py（同目录），复用它的鉴权与 KS 调用。
+依赖同目录 kb.py 的 fetch_l1，以及 mcp/ 下的网关与路由（TDAI_MCP_DIR）。
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import urllib.request
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+PIPE_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(PIPE_DIR))
 import kb  # noqa: E402
+
+# 统一写入网关 / 判域器所在的 mcp 目录（部署时由 TDAI_MCP_DIR 指定；repo 内是 ../mcp）
+MCP_DIR = Path(os.environ.get("TDAI_MCP_DIR") or (PIPE_DIR / "mcp"))
+if not MCP_DIR.is_dir():
+    MCP_DIR = PIPE_DIR.parent / "mcp"
+if str(MCP_DIR) not in sys.path:
+    sys.path.insert(0, str(MCP_DIR))
+
+MAP_PATH = os.environ.get("TDAI_DOMAIN_MAP") or os.path.expanduser("~/.config/tdai-wiki-pipeline/domain_map.json")
+PERSONAL_DOMAIN = "personal"
+CHUNK = 4
 
 CORE_URL = os.environ.get("CORE_URL", "http://127.0.0.1:8420")
 STATE_PATH = Path(os.environ.get("CONV2WIKI_STATE", "~/.config/tdai-wiki/state.json")).expanduser()
@@ -123,14 +141,16 @@ def classify(item: dict) -> tuple[bool, bool]:
 # 所以这里用订阅池里的 glm-5.3-flash 做分拣（便宜、快、够用）。
 
 SCOPE_SYSTEM = (
-    "你是知识分拣器。判断每条记忆该进哪个 wiki，只输出 JSON，不要解释。\n"
+    "你是知识分拣器。判断每条记忆该进 personal 域还是共享域，只输出 JSON，不要解释。\n"
     "\n"
-    "team = 团队 wiki 只收「资产 / 服务 / 仓库」类事实，三要素：是什么、做什么用、跑在哪"
-    "（哪台机器 / 容器 / 端口 / 域名 / 路径 / 仓库地址）。典型：服务器上跑着哪些服务、"
-    "每个服务的用途与端口、容器名与镜像、域名与反代关系、仓库地址与它承载的项目。\n"
+    "team = 共享域（tech-stack / governance / projects / research / wealth / knowledge）只收"
+    "「是什么」类可复用事实：资产 / 服务 / 仓库 / 端点 / 配置 / 纪律 / 稳定结论，"
+    "尽量给全三要素：是什么、做什么用、跑在哪（哪台机器 / 容器 / 端口 / 域名 / 路径 / 仓库地址）。"
+    "典型：服务器上跑着哪些服务、每个服务的用途与端口、容器名与镜像、域名与反代关系、"
+    "仓库地址与它承载的项目、投资纪律、研究结论。\n"
     "\n"
-    "personal = 个人 wiki 收：个人任务、计划、待办、偏好、画像、写作/关系/健康/投资决策、"
-    "操作细节与排障过程、动机与理由、以及任何只有本人能推进的事。\n"
+    "personal = personal 域（个人知识库）收：个人任务、计划、待办、偏好、画像、写作/关系/健康/"
+    "投资决策、操作细节与排障过程、动机与理由、以及任何只有本人能推进的事。\n"
     "\n"
     "both = 同一条信息里既有「可复用的资产位置事实」又有「只属于我的细节/计划」，"
     "两部分都值得分别记录。\n"
@@ -355,11 +375,68 @@ def save_state(state: dict) -> None:
 
 # ── 主流程 ──────────────────────────────────────────────────────────────
 
+def _sync_wlib_env(team: str, user: str) -> None:
+    """让共享的 wlib 使用与 L1 拉取一致的域注册表与身份。"""
+    import wlib
+
+    if MAP_PATH and Path(MAP_PATH).is_file():
+        wlib.DOMAIN_MAP = Path(MAP_PATH)
+    if team:
+        wlib.TEAM = team
+    if user:
+        wlib.USER = user
+
+
+def _fallback_title(text: str) -> str:
+    first = (text.splitlines() or [""])[0].split("。")[0].strip()
+    return first[:40] or "未命名事实"
+
+
+def _chunked(seq: list, n: int) -> list[list]:
+    return [seq[i:i + n] for i in range(0, len(seq), n)] or []
+
+
+def _build_shared_md(domain_cfg: dict, items: list[dict], day: str, label: str, session: str) -> str:
+    lines = [
+        f"# {domain_cfg['name']} · 对话沉淀 {day}",
+        "",
+        f"> 来源：{label}（L1 自动分拣）；原始会话 {session}；采集时间 {day}。",
+        "> 本文件只收「是什么」类可复用事实，操作步骤与排障过程留在个人知识库 / skill。",
+        "",
+    ]
+    for it in items:
+        body = (it.get("content") or "").strip()
+        lines += [
+            f"## {it.get('_title') or _fallback_title(body)}", "",
+            body, "",
+            f"（来源：{label} / {it.get('id')}）", "",
+        ]
+    return "\n".join(lines)
+
+
+def _trigger_compile() -> bool:
+    """脱离终端拉起 mcp/xchain.py（快照→ingest→QA→失败回滚）。"""
+    xchain = MCP_DIR / "xchain.py"
+    if not xchain.is_file():
+        log(f"未找到 {xchain}，跳过立即编译（交给 compile_pending）")
+        return False
+    log_path = MCP_DIR / "compile_tx_worker.log"
+    lf = open(log_path, "a", encoding="utf-8")
+    try:
+        subprocess.Popen(
+            [sys.executable, str(xchain)], stdin=subprocess.DEVNULL, stdout=lf, stderr=lf,
+            start_new_session=True, cwd=str(MCP_DIR),
+        )
+        return True
+    finally:
+        lf.close()
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="L1 记忆 → 个人/团队 wiki")
-    ap.add_argument("--apply", action="store_true", help="真的写 wiki 并触发 ingest")
-    ap.add_argument("--dry-run", action="store_true", help="只打印分拣结果与生成的 md")
-    ap.add_argument("--no-llm", action="store_true", help="团队版用规则改写，不调模型")
+    ap = argparse.ArgumentParser(description="L1 记忆 → 7 大域 wiki（personal 域 + 统一路由到共享域）")
+    ap.add_argument("--apply", action="store_true", help="经统一网关写 wiki 并触发事务编译")
+    ap.add_argument("--dry-run", action="store_true", help="只打印分拣结果与目标域，不写任何东西")
+    ap.add_argument("--no-llm", action="store_true", help="判域不调模型（关键词/别名兜底）")
     ap.add_argument("--classifier", default=os.environ.get("CONV2WIKI_CLASSIFIER", "llm"),
                     choices=["llm", "keyword"], help="分拣方式：llm（默认，模型判断）/ keyword（旧规则兜底）")
     ap.add_argument("--limit", type=int, default=300)
@@ -369,8 +446,6 @@ def main() -> None:
     ap.add_argument("--user", default=os.environ.get("TDAI_USER_ID", ""))
     ap.add_argument("--team", default=os.environ.get("TEAM_ID") or os.environ.get("TDAI_TEAM_ID") or "")
     ap.add_argument("--session", default=os.environ.get("SESSION_LABEL", "agent:main"))
-    ap.add_argument("--personal-wiki", default=os.environ.get("PERSONAL_WIKI_ID", ""))
-    ap.add_argument("--team-wiki", default=os.environ.get("TEAM_WIKI_ID", ""))
     a = ap.parse_args()
 
     state = load_state()
@@ -409,40 +484,100 @@ def main() -> None:
     p_items = personal + dual
     t_items = team + dual
 
-    p_md = build_personal_md(p_items, day) if p_items else ""
-    t_md = (build_team_md_rules if a.no_llm else build_team_md_llm)(t_items, day, a.agent, a.session) if t_items else ""
+    # 新模型：个人侧 → personal 域；团队侧 → 统一判域器在 6 个共享域里选（排除 personal）
+    import gateway  # noqa: E402
+    import router as mcp_router  # noqa: E402
+    import wlib  # noqa: E402
 
-    tag = f"{day}-{datetime.now(timezone.utc).strftime('%H%M')}"
-    p_name, t_name = f"personal-{tag}.md", f"infra-{tag}.md"
+    _sync_wlib_env(a.team, a.user)
+    domains = wlib.domains()
+    if PERSONAL_DOMAIN not in domains:
+        raise SystemExit(f"domain_map 里没有 {PERSONAL_DOMAIN} 域（{MAP_PATH}）")
 
+    by_domain: dict[str, list[dict]] = defaultdict(list)
+    unsure: list[dict] = []
+    for it in t_items:
+        body = (it.get("content") or "").strip()
+        title = _fallback_title(body)
+        r = mcp_router.route(title, body, body[:120], use_llm=not a.no_llm, exclude=[PERSONAL_DOMAIN])
+        row = dict(it, _title=title, _route=r)
+        if r.get("domain"):
+            by_domain[r["domain"]].append(row)
+        else:
+            unsure.append(row)
+
+    label = agent_label(a.agent or "")
     if a.dry_run or not a.apply:
-        print(f"=== 个人 wiki 源（{p_name}，{len(p_items)} 条）===")
-        print(p_md[:1800] or "（空）")
-        print(f"\n=== 团队 wiki 源（{t_name}，{len(t_items)} 条）===")
-        print(t_md[:1800] or "（空）")
-        print("\n（dry-run：未写入任何东西。加 --apply 才会推源并触发 ingest）")
+        print(f"=== personal 域（{len(p_items)} 条）===")
+        if p_items:
+            print(build_personal_md(p_items, day)[:1800])
+        for slug, its in sorted(by_domain.items()):
+            print(f"\n=== 共享域 {slug}（{len(its)} 条）===")
+            print(_build_shared_md(domains[slug], its, day, label, a.session)[:1200])
+        if unsure:
+            print(f"\n=== 判不准 → inbox（{len(unsure)} 条）===")
+            for u in unsure[:10]:
+                print(f"  - [{u.get('id')}] {u.get('_title')} ({(u.get('_route') or {}).get('why')})")
+        print("\n（dry-run：未写入任何东西。加 --apply 才会经统一网关写入并触发编译）")
         return
 
-    if not a.personal_wiki or not a.team_wiki:
-        raise SystemExit("缺 --personal-wiki / --team-wiki（或 PERSONAL_WIKI_ID / TEAM_WIKI_ID）")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M")
+    pushed = 0
 
-    if p_md:
-        kb.call("/wiki/raw/write", {"team_id": a.team, "wiki_id": a.personal_wiki,
-                                    "files": [{"filename": p_name, "content": p_md, "encoding": "utf8"}]}, auth=True)
-        log(f"已推个人源 {p_name}")
-    if t_md:
-        kb.call("/wiki/raw/write", {"team_id": a.team, "wiki_id": a.team_wiki,
-                                    "files": [{"filename": t_name, "content": t_md, "encoding": "utf8"}]}, auth=True)
-        log(f"已推团队源 {t_name}")
+    if p_items:
+        md = build_personal_md(p_items, day)
+        ids = ",".join(str(x.get("id")) for x in p_items)
+        gateway.write_document(
+            title=f"个人知识与计划 {day}",
+            content=md,
+            author=label,
+            summary=f"personal 域：{len(p_items)} 条个人/双栖 L1 记忆（{day}）",
+            domain=PERSONAL_DOMAIN,
+            filename=f"personal-{stamp}.md",
+            source_kind="l1",
+            idempotency_key="l1-personal-" + hashlib.md5(ids.encode()).hexdigest()[:30],
+            use_llm=False,
+            use_ks_search=False,
+        )
+        pushed += 1
+        log(f"已推 {PERSONAL_DOMAIN} 域 ← {len(p_items)} 条")
 
-    for wid, name in ((a.personal_wiki, p_name), (a.team_wiki, t_name)):
-        if not name:
-            continue
-        try:
-            kb.call("/wiki/ingest", {"wiki_id": wid, "team_id": a.team, "on_busy": "replace"}, auth=True)
-            log(f"已触发 ingest: {wid}")
-        except SystemExit as e:
-            log(f"ingest {wid} 跳过：{e}")
+    for slug, its in by_domain.items():
+        cfg = domains[slug]
+        for n, ch in enumerate(_chunked(its, CHUNK)):
+            md = _build_shared_md(cfg, ch, day, label, a.session)
+            ids = ",".join(str(x.get("id")) for x in ch)
+            gateway.write_document(
+                title=" / ".join(str(x.get("_title") or "") for x in ch if x.get("_title"))[:80] or cfg["name"],
+                content=md,
+                author=label,
+                summary="；".join(str(x.get("_title") or "") for x in ch)[:300],
+                domain=slug,
+                filename=f"l1-{slug}-{stamp}-{n + 1}.md",
+                source_kind="l1",
+                idempotency_key=f"l1-{slug}-" + hashlib.md5(ids.encode()).hexdigest()[:30],
+                use_llm=False,
+                use_ks_search=False,
+            )
+            pushed += 1
+        log(f"已推共享域 {slug} ← {len(its)} 条")
+
+    if unsure:
+        for u in unsure:
+            gateway._save_to_inbox(
+                title=u.get("_title") or _fallback_title(str(u.get("content") or "")),
+                summary=str(u.get("content") or "")[:120],
+                author=label,
+                content=str(u.get("content") or ""),
+                route_result=u.get("_route") or {},
+                trace={},
+                source_kind="l1",
+            )
+        log(f"判不准 {len(unsure)} 条 → inbox")
+
+    if pushed:
+        ok = _trigger_compile()
+        log(f"写入 {pushed} 个源文件，已触发事务编译 xchain（ok={ok}）")
 
     state["cursor"] = fresh[-1].get("created_at")
     state["pushed_ids"] = (state.get("pushed_ids") or []) + [i["id"] for i in fresh][-2000:]

@@ -154,6 +154,7 @@ def route(
     use_embeddings: bool = True,
     use_ks_search: bool = True,
     trace: dict | None = None,
+    exclude: list[str] | None = None,
 ) -> dict:
     """返回 {"domain": slug|None, "confidence": float, "how": str, "why": str, "candidates": [...], ...}。"""
     title = (title or "").strip()
@@ -163,6 +164,9 @@ def route(
         raise ValueError("title is required")
 
     domains = wlib.domains()
+    if exclude:
+        excluded = set(exclude)
+        domains = {k: v for k, v in domains.items() if k not in excluded}
     pages = semantic_index.load_pages()
     if not pages:
         try:
@@ -181,6 +185,8 @@ def route(
     )
     hits = search_hits(title, summary, content) if use_ks_search else []
     candidates = _merge_candidates(sem_cands, hits, limit=8)
+    if exclude:
+        candidates = [c for c in candidates if c.get("domain") in domains]
 
     result = {
         "domain": None,
@@ -285,7 +291,7 @@ def route(
 
     if not use_llm or llm_domain is None:
         kw, n = keyword_route(title, summary, content)
-        if kw:
+        if kw and kw in domains:
             result.update(domain=kw, confidence=0.5, how="keyword", why=f"别名命中{n}")
             return result
 
