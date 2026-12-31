@@ -1,19 +1,46 @@
 {
-  "_comment": "domain_map.json 示例：slug -> 你在 TDAI Knowledge 里的 llm_wiki。真实文件通常含你的全部域。",
-  "example-domain-a": {
-    "wiki_id": "wiki-xxxxxxxx",
-    "name": "示例域 A",
-    "summary": "一句话说清这个域收什么：资产、服务、端点、配置事实、稳定结论；不收操作步骤与排障过程。",
-    "bind": ["agt-xxxxxxxx"],
-    "max_pages": 30,
-    "aliases": ["示例", "example", "endpoint", "quota"]
+  "_comment": "domain_map.json 示例：仅登记【共享池】的粗粒度大域（推荐全部 bind: []，所有内外 AI 统一走 tdai-wiki MCP 按需读写）。Agent 专属私有库请勿写进本文件。",
+  "personal": {
+    "wiki_id": "wiki-aaaa1111",
+    "name": "个人协作偏好与画像",
+    "summary": "跨 AI 共享的通用协作偏好：沟通语言、回答风格、工程推进与验收纪律（严禁收录私生活、行程、感情、日记、个人账密与金融账号）。",
+    "bind": [],
+    "max_pages": 120,
+    "aliases": ["协作偏好", "沟通风格", "工作偏好", "方案纪律"],
+    "topics": ["collab-prefs", "workflow-rules", "profile"],
+    "topic_labels": {
+      "collab-prefs": "交互与表达偏好",
+      "workflow-rules": "方案推进与协作纪律",
+      "profile": "通用个人背景"
+    }
   },
-  "example-domain-b": {
-    "wiki_id": "wiki-yyyyyyyy",
-    "name": "示例域 B",
-    "summary": "另一个正交主题的域，用于演示判域与并入/新建的边界。",
-    "bind": ["agt-xxxxxxxx"],
-    "max_pages": 45,
-    "aliases": ["示例 B", "example-b"]
+  "tech-stack": {
+    "wiki_id": "wiki-bbbb2222",
+    "name": "技术与 AI 底座",
+    "summary": "服务器与网络运维、自建服务、模型网关与额度、记忆栈、Agent 网关与插件/MCP 接入。",
+    "bind": [],
+    "max_pages": 500,
+    "aliases": ["服务器", "docker", "nginx", "MCP", "网关", "代理"],
+    "topics": ["infra", "self-hosted", "model-gateway", "agent-core"],
+    "topic_labels": {
+      "infra": "服务器与网络运维",
+      "self-hosted": "自建底座服务",
+      "model-gateway": "模型与网关",
+      "agent-core": "Agent 核心与接入"
+    }
+  },
+  "governance": {
+    "wiki_id": "wiki-xxxx3333",
+    "name": "协作规范与技能",
+    "summary": "人机分工、不可逆操作审批红线、只读审核与复盘工作流、技能库治理规范。",
+    "bind": [],
+    "max_pages": 250,
+    "aliases": ["复盘", "审批", "脱敏", "技能规范", "工作流"],
+    "topics": ["conduct", "workflows", "skills"],
+    "topic_labels": {
+      "conduct": "行为与沟通准则",
+      "workflows": "复盘与审核流程",
+      "skills": "技能库治理"
+    }
   }
 }

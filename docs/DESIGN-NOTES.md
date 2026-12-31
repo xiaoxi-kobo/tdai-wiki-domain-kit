@@ -2,6 +2,15 @@
 
 不写数据、不写个体域；只写换一套 TDAI Knowledge 部署时同样会踩的点。
 
+## 0. 分层隔离：私有层与共享层物理分离（纯 MCP + 每日复盘兜底）
+
+- **为什么最终关闭「后台自动同步私有 L1 → 共享库」**：
+  1. **防隐私误泄漏**：后台定时脚本扫描 L1 只能靠 LLM 软闸门过滤，极易把私人生活、出行行程、个人银行/券商账号等私密记忆漏进对外部 AI 开放的共享池；物理断开后台同步才是最牢的隔离边界。
+  2. **防碎片噪音污染**：L1 是逐轮切碎的孤立短句，缺少完整上下文（分不清中途试错还是最终拍板）；由掌握完整对话脉络的 AI 在定型后主动调 `wiki_write`，或在夜间「每日复盘」中统一提炼写入，信噪比高一个量级。
+  3. **根治记忆层与共享 Wiki 重复注入**：共享大域统一 `bind: []`（不绑给任何单个原生 Agent），TDAI Proxy 不会把共享域塞进每轮预注入；原生 Agent 只绑定自己的专属私有库（不进 `domain_map.json`、不暴露给 MCP），查共享知识一律按需调 MCP `wiki_search`。
+- **所有 AI 平权接入**：原生 Agent（如 Hermes，建议通过 `tools.include` 仅挂载 6 个核心读写工具控制上下文开销）与外部 AI 客户端（Antigravity / Codex / Claude / Cursor 等）共用同一套无状态 Streamable HTTP MCP（`TDAI_MCP_STATELESS_HTTP=1`），服务端重启后客户端无需重连。
+- **私有个人库独立同步**：`pipeline/conv2wiki.py --personal-only --personal-wiki "$TDAI_PRIVATE_PERSONAL_WIKI_ID"` 只把个人侧 L1 写入 `domain_map.json` 之外的私有库，与共享池的 `personal`（仅放跨 AI 协作偏好）彻底解耦。
+
 ## 1. 统一写入网关与判域
 
 - **L1 批处理与 MCP 在线入口必须走同一套路由器**：早期批处理（`domain_router.py`，L1→域）与在线判域（`router.py`，文档→域）是两套 prompt/阈值/兜底，同一主题可能落进不同域。现已统一收口到 `mcp/router.py` + `mcp/gateway.py`：共享同一份 `semantic_index.db` 侧车索引、精确标题/别名命中规则、`CONF_MIN=0.45` 门槛、别名 `>=2` 兜底与事务编译链（`xchain.py` → `xworker.py`）。
