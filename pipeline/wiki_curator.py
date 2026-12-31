@@ -106,6 +106,7 @@ def main() -> int:
         except SystemExit:
             pass
 
+    dom_wikis = {d.get("wiki_id") for d in doms.values() if d.get("wiki_id")}
     for ag, label in load_agents(doms).items():
         want = {d["wiki_id"] for d in doms.values() if d.get("wiki_id") and ag in (d.get("bind") or [])}
         try:
@@ -114,6 +115,8 @@ def main() -> int:
             problems.append(f"agent {label}({ag}): 拉取绑定失败 {e}")
             continue
         missing, extra = want - have, have - want
+        # 共享域现在不绑给任何 AI（2026-12-30）；agent 自己名下的库不在 domain_map 里，不算「多绑」
+        extra = {w for w in extra if w in dom_wikis}
         if missing:
             problems.append(f"{label}({ag}) 漏绑: {sorted(missing)}")
         if extra:
