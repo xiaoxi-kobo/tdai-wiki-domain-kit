@@ -90,7 +90,10 @@ def cmd_list(a: argparse.Namespace) -> None:
     if not items:
         log("(没有 wiki)")
     for it in items:
-        print(f"{it.get('wiki_id')}  {it.get('status'):<12} pages={it.get('page_count', 0):<4} {it.get('name')}")
+        st = it.get('status') or 'unknown'
+        pc = it.get('page_count')
+        pc_str = str(pc if pc is not None else 0)
+        print(f"{it.get('wiki_id')}  {st:<12} pages={pc_str:<4} {it.get('name')}")
 
 
 def cmd_create(a: argparse.Namespace) -> None:

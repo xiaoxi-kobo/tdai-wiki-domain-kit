@@ -94,24 +94,34 @@ def core_call(path: str, body: dict) -> dict:
 
 
 def fetch_l1(agent_id: str, user_id: str, team_id: str, since: str | None, limit: int) -> list[dict]:
-    """按 created_at 升序拉 L1；since 为 ISO 时间（不含）。"""
+    """拉 since 之后、最早的 limit 条 L1（created_at 升序）；limit<=0 表示不限条数。
+
+    /v2/atomic/query 按 created_at 倒序返回（新→旧）。这里逐页往后翻、翻到
+    created_at <= since 就停，所以 since 之后有多少条都能拿到；再按时间取「最早的」
+    limit 条 —— 游标（= 本批最后一条 created_at）单调推进，不丢夹在中间的条目。
+    """
     out: list[dict] = []
     offset = 0
-    while len(out) < limit:
+    while True:
         page = core_call("/v2/atomic/query", {
             "agent_id": agent_id, "user_id": user_id, "team_id": team_id,
-            "limit": min(100, limit - len(out)), "offset": offset,
+            "limit": 100, "offset": offset,
         })
         items = page.get("items") or []
         if not items:
             break
-        out.extend(items)
         offset += len(items)
-        if len(items) < min(100, limit - len(out) + len(items)):
+        stop = False
+        for i in items:
+            if since and (i.get("created_at") or "") <= since:
+                stop = True
+                break
+            out.append(i)
+        if stop or len(items) < 100:
             break
-    if since:
-        out = [i for i in out if (i.get("created_at") or "") > since]
     out.sort(key=lambda i: i.get("created_at") or "")
+    if limit and limit > 0:
+        out = out[:limit]
     return out
 
 
@@ -440,7 +450,9 @@ def main() -> None:
     ap.add_argument("--dry-run", action="store_true", help="只打印分拣结果与目标域，不写任何东西")
     ap.add_argument("--no-llm", action="store_true", help="判域不调模型（关键词/别名兜底）")
     ap.add_argument("--personal-only", action="store_true",
-                    help="只跑个人侧（原路径写 personal 域）；团队侧交给 domain_router")
+                    help="只跑个人侧（原路径写私有个人 wiki）；共享域改由 MCP 主动写入")
+    ap.add_argument("--personal-wiki", default=os.environ.get("TDAI_PRIVATE_PERSONAL_WIKI_ID", "").strip(),
+                    help="显式指定私有个人 wiki_id（默认读 $TDAI_PRIVATE_PERSONAL_WIKI_ID，与共享 domain_map 隔离）")
     ap.add_argument("--classifier", default=os.environ.get("CONV2WIKI_CLASSIFIER", "llm"),
                     choices=["llm", "keyword"], help="分拣方式：llm（默认，模型判断）/ keyword（旧规则兜底）")
     ap.add_argument("--limit", type=int, default=300)
@@ -495,8 +507,9 @@ def main() -> None:
 
     _sync_wlib_env(a.team, a.user)
     domains = wlib.domains()
-    if PERSONAL_DOMAIN not in domains:
-        raise SystemExit(f"domain_map 里没有 {PERSONAL_DOMAIN} 域（{MAP_PATH}）")
+    personal_wid = (a.personal_wiki or "").strip() or (domains.get(PERSONAL_DOMAIN) or {}).get("wiki_id", "")
+    if not personal_wid:
+        raise SystemExit(f"未指定私人个人 wiki（传 --personal-wiki 或配 $TDAI_PRIVATE_PERSONAL_WIKI_ID，或 domain_map 含 {PERSONAL_DOMAIN}）")
 
     by_domain: dict[str, list[dict]] = defaultdict(list)
     unsure: list[dict] = []
@@ -531,11 +544,11 @@ def main() -> None:
     # 个人侧：坚持原方式——直写 personal 域 raw 源 + 裸 ingest（不进统一网关 / 事务编译）
     if p_items:
         md = build_personal_md(p_items, day)
-        p_wid = domains[PERSONAL_DOMAIN]["wiki_id"]
+        p_wid = personal_wid
         p_name = f"personal-{day}-{datetime.now(timezone.utc).strftime('%H%M')}.md"
         kb.call("/wiki/raw/write", {"team_id": a.team, "wiki_id": p_wid,
                                     "files": [{"filename": p_name, "content": md, "encoding": "utf8"}]}, auth=True)
-        log(f"已推 personal 源 {p_name}")
+        log(f"已推 personal 私有源 {p_name} -> {p_wid}")
         try:
             kb.call("/wiki/ingest", {"wiki_id": p_wid, "team_id": a.team, "on_busy": "replace"}, auth=True)
             log("已触发 personal ingest")
